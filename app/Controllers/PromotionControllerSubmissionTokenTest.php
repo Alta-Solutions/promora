@@ -66,7 +66,13 @@ class PromotionControllerSubmissionTokenTest extends TestCase {
         $formData = $this->invokePrivate($controller, 'getFormData');
 
         $this->assertArrayNotHasKey('target_category_id', $formData);
-        $this->assertSame(['123'], $formData['filters']['categories:in']);
+        $this->assertSame($_POST['filters'], $formData['filters']);
+        $this->assertSame([
+            'include_groups' => [[
+                'operator' => 'all',
+                'rules' => [['type' => 'categories:in', 'value' => [123]]],
+            ]],
+        ], $this->invokePrivate($controller, 'getSubmittedFilters'));
     }
 
     private function createController(): PromotionController {

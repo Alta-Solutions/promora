@@ -1,4 +1,4 @@
-function createPromotionPreview({ readInputs, renderRows, count, more, error, loadError }) {
+function createPromotionPreview({ readInputs, renderRows, count, more, error, loadError, onResult }) {
     let timer;
     let activeRequest;
     let generation = 0;
@@ -61,6 +61,7 @@ function createPromotionPreview({ readInputs, renderRows, count, more, error, lo
             }
             more.hidden = !cursor;
             renderRows(products);
+            onResult?.(data);
         } catch (failure) {
             if (isLatest()) {
                 error.textContent = failure instanceof Error && failure.message && failure.name !== 'TypeError'

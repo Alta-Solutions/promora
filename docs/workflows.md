@@ -22,6 +22,24 @@ Flow:
 Duplicate-submit protection is intentionally both client-side and server-side.
 Do not remove the server-side token when changing the loading UI.
 
+Create, edit and duplicate show inclusion rules in groups. Each group matches
+all its rules (`all`) or any of its rules (`any`). A cache row must match every
+group. Matching any exclusion removes that row. The form and preview show a
+catalog-wide scope warning when no inclusion rules are effective.
+
+Existing flat filters open as one `all` group. The first successful form save
+stores the grouped JSON. An equivalent conversion leaves the sync queue and
+Omnibus terms timestamp unchanged. See the
+[filter groups plan](promotion-filter-groups-plan.md) for rollout requirements.
+
+The SKU picker also accepts comma or newline separated SKUs. Pasted entries use
+`{"sku":"PARENT","include_variants":true}` in a `sku:in` rule. A matching parent
+SKU selects its cached variants, including variants without a SKU and variants
+added on a later cache sync. A simple product selects its own row. A matching
+variant SKU selects that variant. When variants exist, the parent row is not
+selected by a family entry. Existing string entries remain exact SKU matches.
+The same rules apply to exclusions and are evaluated within the selected store.
+
 ## Active Promotion Correction
 
 Route: `?route=promotions&action=edit&id={promotion_id}`
@@ -78,6 +96,10 @@ Route: `?route=promotions&action=preview`
 The create/edit views send filters, discount percent, and start date via AJAX.
 `PromotionService::previewPromotionProducts()` calculates candidate products and
 Omnibus validation state without writing BigCommerce data.
+
+Preview, filter statistics, sync selection and `api&action=test_filters` use the
+same store-scoped cache predicates. The preview cursor accepts equivalent legacy
+and grouped filters. Malformed filters return a validation error.
 
 ## Promotion Sync
 

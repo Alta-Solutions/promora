@@ -93,7 +93,7 @@ class SyncController {
             $jobType = 'cleanup_single';
         } else {
             // Ako je aktivna, brojimo koliko proizvoda treba DODATI/AŽURIRATI po filterima
-            $filters = json_decode($promotion['filters'], true);
+            $filters = $promotion['filters'];
             $cacheService = new \App\Services\ProductCacheService();
             $totalItems = $cacheService->countProductsByFilters($filters);
             $jobType = 'single_sync';

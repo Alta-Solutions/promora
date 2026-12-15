@@ -35,6 +35,7 @@
     </script>
     <?php if ($isPromotionFilterPage): ?>
         <script src="public/js/promotion-product-picker.js?v=<?= filemtime(ROOT_PATH . 'public/js/promotion-product-picker.js') ?>"></script>
+        <script src="public/js/promotion-filter-editor.js?v=<?= filemtime(ROOT_PATH . 'public/js/promotion-filter-editor.js') ?>"></script>
     <?php endif; ?>
 </head>
 <body>

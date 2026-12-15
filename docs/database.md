@@ -71,6 +71,18 @@ Key fields:
 - `color`
 - `description`
 
+The `filters` JSON column stores `include_groups` as a list of groups with an
+`operator` (`all` or `any`) and a list of `rules` with `type` and `value` keys.
+The `exclude`, `_block_below_cost_price`, and `_manual_unblocked_items` keys
+remain at the top level. An empty `include_groups` list matches the catalog
+subject to exclusions.
+
+The shared parser reads flat and grouped JSON. A form save converts each valid
+legacy record in place without a schema migration. Reads and sync leave the
+stored JSON as it is. An unrecognized legacy key raises a validation error
+and the original record is preserved. Grouped archive text displays
+parenthesized group operators. Existing archives retain their saved JSON and text.
+
 ### `promotion_products`
 
 One row owns a store, product and variant. Migration 202611230004 maps a parent

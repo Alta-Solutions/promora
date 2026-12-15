@@ -84,7 +84,7 @@ if (!$promotion) {
 $service = new PromotionService($db);
 $cacheService = new ProductCacheService($db);
 $activePromotions = $promotionModel->findActive();
-$filters = json_decode($promotion['filters'] ?? '{}', true) ?: [];
+$filters = $promotion['filters'] ?? '{}';
 $items = $cacheService->getProductsByFilters($filters, $limit, $offset);
 
 $serviceClass = new ReflectionClass(PromotionService::class);
