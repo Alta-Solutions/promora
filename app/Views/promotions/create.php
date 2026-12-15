@@ -995,12 +995,12 @@ async function updatePreview(loadMore = false) {
     if (loadMore && !previewNextCursor) {
         return;
     }
-    
+
     const requestId = ++previewRequestId;
     const loadMoreButton = document.getElementById('preview-load-more');
     loadMoreButton.disabled = true;
     const discount = document.getElementById('promo-discount').value || 0;
-    
+
     try {
         const params = new URLSearchParams();
         params.append('_csrf_token', csrfToken);
@@ -1017,7 +1017,7 @@ async function updatePreview(loadMore = false) {
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: params
         });
-        
+
         const result = await response.json();
         if (requestId !== previewRequestId || fingerprint !== buildPreviewFingerprint(buildFiltersPayload())) {
             return;
@@ -1028,7 +1028,7 @@ async function updatePreview(loadMore = false) {
             document.getElementById('promotion-preview-scope-warning').hidden = !data.no_inclusion_filters;
             const products = data.products || [];
             pruneManualUnblocks(products);
-            
+
             document.getElementById('preview-count').textContent = data.total_products;
             previewProducts = loadMore ? previewProducts.concat(products) : products;
             previewNextCursor = data.next_cursor || null;
