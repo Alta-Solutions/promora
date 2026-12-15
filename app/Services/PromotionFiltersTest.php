@@ -7,6 +7,39 @@ use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 
 final class PromotionFiltersTest extends TestCase {
+    public function testSkuFamilyEntriesPreserveExactValuesAndRejectMalformedObjects(): void {
+        $filters = PromotionFilters::from([
+            'include_groups' => [['operator' => 'all', 'rules' => [[
+                'type' => 'sku:in', 'value' => [
+                    '001', '0', '001', ['sku' => ' PARENT ', 'include_variants' => true],
+                    ['sku' => 'PARENT', 'include_variants' => true], 'UNKNOWN',
+                ],
+            ]]]],
+        ]);
+        self::assertSame(['001', '0', ['sku' => 'PARENT', 'include_variants' => true], 'UNKNOWN'],
+            $filters->groups()[0]['rules'][0]['value']);
+        self::assertTrue($filters->hasSkuFamilies());
+        self::assertSame($filters->fingerprint(), PromotionFilters::from(json_encode($filters->forStorage()))->fingerprint());
+        self::assertNotSame($filters->fingerprint(), PromotionFilters::from([
+            'include_groups' => [['operator' => 'all', 'rules' => [[
+                'type' => 'sku:in', 'value' => ['001', '0', 'PARENT', 'UNKNOWN'],
+            ]]]],
+        ])->fingerprint());
+        foreach ([
+            ['sku' => 'X'], ['sku' => '', 'include_variants' => true],
+            ['sku' => 'X', 'include_variants' => false],
+            ['sku' => 'X', 'include_variants' => true, 'extra' => 1],
+        ] as $invalid) {
+            try {
+                PromotionFilters::from(['include_groups' => [['operator' => 'all', 'rules' => [[
+                    'type' => 'sku:in', 'value' => [$invalid],
+                ]]]]]);
+                self::fail('Malformed family SKU was accepted.');
+            } catch (\InvalidArgumentException $e) {
+                self::assertNotSame('', $e->getMessage());
+            }
+        }
+    }
     public function testLegacyFiltersHaveTheSameFingerprintAsTheirGroupedConversion(): void {
         $legacy = PromotionFilters::from('{"sku:in":"B,A","categories:in":[408,"409"],"is_visible":true,"exclude":{"brand_id":"2,3"}}');
         $grouped = PromotionFilters::from([
@@ -103,5 +136,10 @@ final class PromotionFiltersTest extends TestCase {
                 'brand_id' => ['55' => 'Sample'],
             ])
         );
+        self::assertSame('(SKUs: PARENT (including variants), CHILD)', $archive->buildFiltersText([
+            'include_groups' => [['operator' => 'all', 'rules' => [[
+                'type' => 'sku:in', 'value' => [['sku' => 'PARENT', 'include_variants' => true], 'CHILD'],
+            ]]]],
+        ]));
     }
 }

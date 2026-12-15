@@ -13,6 +13,7 @@
         groups: [],
         products: [],
         selected: new Set(),
+        familySkus: new Set(),
         collapsedProductIds: new Set(),
         loading: false,
         selectAllSearchLoading: false,
@@ -53,7 +54,19 @@
 
     function normalizeSkuValues(value) {
         if (Array.isArray(value)) {
-            return value.map(item => String(item)).filter(item => item !== '');
+            const seen = new Set();
+            return value.map(item => {
+                if (item && typeof item === 'object' && item.include_variants === true) {
+                    return { sku: String(item.sku ?? '').trim(), include_variants: true };
+                }
+                return String(item ?? '').trim();
+            }).filter(item => {
+                const sku = typeof item === 'string' ? item : item.sku;
+                const key = (typeof item === 'string' ? 'exact:' : 'family:') + sku;
+                if (!sku || seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
         }
 
         if (value === null || value === undefined || value === '') {
@@ -64,6 +77,10 @@
             .split(',')
             .map(item => item.trim())
             .filter(item => item !== '');
+    }
+
+    function parseBulkSkus(value) {
+        return [...new Set(String(value).split(/[,\r\n]+/).map(sku => sku.trim()).filter(Boolean))];
     }
 
     function getFilter(index, scope) {
@@ -122,11 +139,14 @@
         return appT('product_picker.many_selected', { count });
     }
 
-    function selectedChipHtml(index, scope, sku, hidden = false) {
+    function selectedChipHtml(index, scope, selection, hidden = false) {
+        const family = typeof selection !== 'string';
+        const sku = family ? selection.sku : selection;
+        const label = family ? `${sku} (${appT('product_picker.include_variants')})` : sku;
         return `
             <span class="promotion-product-picker-chip"${hidden ? ' hidden' : ''}>
-                <span>${html(sku)}</span>
-                <button type="button" onclick="removeProductSkuSelection(${index}, ${jsArg(scope)}, ${jsArg(sku)})" aria-label="${html(appT('product_picker.remove_sku', { sku }))}">x</button>
+                <span>${html(label)}</span>
+                <button type="button" onclick="removeProductSkuSelection(${index}, ${jsArg(scope)}, ${jsArg(sku)}, ${family})" aria-label="${html(appT('product_picker.remove_sku', { sku: label }))}">x</button>
             </span>
         `;
     }
@@ -185,6 +205,12 @@
                 <div class="promotion-product-picker-search-wrap">
                     <span class="promotion-product-picker-search-icon" aria-hidden="true"></span>
                     <input type="search" id="promotion-product-picker-search" class="promotion-product-picker-search" placeholder="${html(appT('product_picker.search_placeholder'))}" autocomplete="off">
+                </div>
+                <div class="promotion-product-picker-sku-input">
+                    <label for="promotion-product-picker-sku-list">${html(appT('product_picker.sku_list_label'))}</label>
+                    <textarea id="promotion-product-picker-sku-list" rows="2" placeholder="${html(appT('product_picker.sku_list_placeholder'))}"></textarea>
+                    <small>${html(appT('product_picker.sku_list_help'))}</small>
+                    <p id="promotion-product-picker-sku-error" role="alert" hidden></p>
                 </div>
                 <div class="promotion-product-picker-meta">
                     <span id="promotion-product-picker-count">${html(appT('product_picker.count', { count: 0 }))}</span>
@@ -249,7 +275,22 @@
                 return;
             }
 
-            setFilterSkus(state.filterIndex, state.scope, Array.from(state.selected));
+            const raw = modal.querySelector('#promotion-product-picker-sku-list').value;
+            const pasted = parseBulkSkus(raw);
+            const error = modal.querySelector('#promotion-product-picker-sku-error');
+            if (raw.trim() && pasted.length === 0) {
+                error.textContent = appT('product_picker.sku_list_empty_error');
+                error.hidden = false;
+                return;
+            }
+            pasted.forEach(sku => {
+                state.selected.delete(sku);
+                state.familySkus.add(sku);
+            });
+            setFilterSkus(state.filterIndex, state.scope, [
+                ...state.selected,
+                ...Array.from(state.familySkus, sku => ({ sku, include_variants: true }))
+            ]);
             closeProductSkuPicker();
         });
 
@@ -334,10 +375,14 @@
         state.groups = [];
         state.products = [];
         state.error = '';
-        state.selected = new Set(getCurrentSkus(index, state.scope));
+        const selections = getCurrentSkus(index, state.scope);
+        state.selected = new Set(selections.filter(item => typeof item === 'string'));
+        state.familySkus = new Set(selections.filter(item => typeof item !== 'string').map(item => item.sku));
         state.collapsedProductIds = new Set();
 
         searchInput.value = '';
+        modal.querySelector('#promotion-product-picker-sku-list').value = '';
+        modal.querySelector('#promotion-product-picker-sku-error').hidden = true;
         modal.hidden = false;
         document.body.classList.add('promotion-product-picker-open');
         renderModal();
@@ -675,8 +720,9 @@
             end,
             total: state.total
         });
-        applyButton.textContent = state.selected.size > 0
-            ? appT('product_picker.apply_with_count', { count: state.selected.size })
+        const selectedCount = state.selected.size + state.familySkus.size;
+        applyButton.textContent = selectedCount > 0
+            ? appT('product_picker.apply_with_count', { count: selectedCount })
             : appT('product_picker.apply');
     }
 
@@ -697,8 +743,9 @@
             : appT('product_picker.select_search_action');
     }
 
-    function removeProductSkuSelection(index, scope, sku) {
-        const selectedSkus = getCurrentSkus(index, scope).filter(value => value !== String(sku));
+    function removeProductSkuSelection(index, scope, sku, family = false) {
+        const selectedSkus = getCurrentSkus(index, scope).filter(value =>
+            !(typeof value === 'string' ? !family && value === sku : family && value.sku === sku));
         setFilterSkus(index, scope, selectedSkus);
     }
 
@@ -728,6 +775,8 @@
     }
 
     window.renderProductSkuPickerControl = renderProductSkuPickerControl;
+    window.normalizeProductSkuValues = normalizeSkuValues;
+    window.parseBulkProductSkus = parseBulkSkus;
     window.openProductSkuPicker = openProductSkuPicker;
     window.closeProductSkuPicker = closeProductSkuPicker;
     window.removeProductSkuSelection = removeProductSkuSelection;

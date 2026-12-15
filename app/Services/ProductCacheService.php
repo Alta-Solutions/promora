@@ -989,11 +989,37 @@ class ProductCacheService {
                 return substr($index->predicate($value, $params), strlen(' AND '));
 
             case 'brand_id':
-            case 'sku:in':
-                $column = $type === 'brand_id' ? 'brand_id' : 'sku';
                 $placeholders = implode(',', array_fill(0, count($value), '?'));
                 array_push($params, ...$value);
-                return "pc.$column IN ($placeholders)";
+                return "pc.brand_id IN ($placeholders)";
+
+            case 'sku:in':
+                [$exact, $families] = PromotionFilters::splitSkuValues($value);
+                $parts = [];
+                if ($exact !== []) {
+                    $placeholders = implode(',', array_fill(0, count($exact), '?'));
+                    array_push($params, ...$exact);
+                    $parts[] = "pc.sku IN ($placeholders)";
+                }
+                if ($families !== []) {
+                    $placeholders = implode(',', array_fill(0, count($families), '?'));
+                    array_push($params, ...$families);
+                    $parts[] = "(pc.sku IN ($placeholders) AND (pc.variant_id IS NOT NULL OR NOT EXISTS (
+                        SELECT 1 FROM products_cache sku_child
+                        WHERE sku_child.store_hash = pc.store_hash
+                          AND sku_child.product_id = pc.product_id
+                          AND sku_child.variant_id IS NOT NULL
+                    )))";
+                    array_push($params, ...$families);
+                    $parts[] = "(pc.variant_id IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM products_cache sku_parent
+                        WHERE sku_parent.store_hash = pc.store_hash
+                          AND sku_parent.product_id = pc.product_id
+                          AND sku_parent.variant_id IS NULL
+                          AND sku_parent.sku IN ($placeholders)
+                    ))";
+                }
+                return '(' . implode(' OR ', $parts) . ')';
 
             case 'product_id':
             case 'sku':
@@ -1020,6 +1046,29 @@ class ProductCacheService {
         }
 
         throw new \LogicException('Missing SQL predicate for promotion filter ' . $type);
+    }
+
+    public function getSkuFamilyContext(array $productIds): array {
+        $productIds = array_values(array_unique(array_filter(array_map('intval', $productIds),
+            static fn(int $id): bool => $id > 0)));
+        if ($productIds === []) {
+            return [];
+        }
+        $placeholders = implode(',', array_fill(0, count($productIds), '?'));
+        $rows = $this->db->fetchAll("SELECT product_id,
+                MAX(CASE WHEN variant_id IS NULL THEN sku ELSE NULL END) AS parent_sku,
+                MAX(CASE WHEN variant_id IS NOT NULL THEN 1 ELSE 0 END) AS has_variants
+            FROM products_cache
+            WHERE store_hash = ? AND product_id IN ($placeholders)
+            GROUP BY product_id", [$this->storeHash, ...$productIds]);
+        $context = [];
+        foreach ($rows as $row) {
+            $context[(int)$row['product_id']] = [
+                'parent_sku' => $row['parent_sku'],
+                'has_variants' => (bool)$row['has_variants'],
+            ];
+        }
+        return $context;
     }
 
     public function getCustomFieldFilterValues(string $fieldName, string $search = '', int $limit = 50): array {

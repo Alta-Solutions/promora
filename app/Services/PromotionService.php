@@ -1048,6 +1048,7 @@ class PromotionService {
             }
             $this->prefetchPromotionProductExclusions($activePromotions, $items);
         }
+        $items = $this->attachSkuFamilyContext($items, $activePromotions);
         $productPromotions = [];
         $zeroPriceSkipped = 0;
 
@@ -1287,6 +1288,7 @@ class PromotionService {
     private function getPromotionItemsNoLongerApplicable(array $items, int $promotionId, array $activePromotions): array {
         $toRestore = [];
         $toApply = [];
+        $items = $this->attachSkuFamilyContext($items, $activePromotions);
 
         foreach ($items as $item) {
             $bestCandidate = $this->calculateBestPromotionCandidate($item, $activePromotions);
@@ -1400,7 +1402,8 @@ class PromotionService {
         $omnibusProductIds = [];
         
         // Dohvati sve trenutno aktivne promocije za poređenje prioriteta
-        $activePromotions = $this->promotionModel->findActive();
+        $activePromotions = $this->normalizeActivePromotionsForBatch($this->promotionModel->findActive());
+        $products = $this->attachSkuFamilyContext($products, $activePromotions);
 
         foreach ($products as $product) {
             try {
@@ -1471,7 +1474,8 @@ class PromotionService {
     }
 
     private function findReplacementPromotionCandidate(array $item, int $excludedPromotionId): ?array {
-        $activePromotions = $this->promotionModel->findActive();
+        $activePromotions = $this->normalizeActivePromotionsForBatch($this->promotionModel->findActive());
+        $item = $this->attachSkuFamilyContext([$item], $activePromotions)[0];
 
         return $this->calculateBestPromotionCandidate(
             $item,
@@ -2574,12 +2578,36 @@ class PromotionService {
             case 'inventory_level:min':
                 return isset($product['inventory_level']) && $product['inventory_level'] >= $value;
             case 'sku':
-            case 'sku:in':
                 if (isset($product['sku'])) {
                     foreach ((array)$value as $sku) {
                         if ($this->filterTextMatches($product['sku'], $sku)) {
                             return true;
                         }
+                    }
+                }
+                return false;
+            case 'sku:in':
+                [$exact, $families] = PromotionFilters::splitSkuValues($value);
+                if (isset($product['sku'])) {
+                    foreach ($exact as $sku) {
+                        if ($this->filterTextMatches($product['sku'], $sku)) {
+                            return true;
+                        }
+                    }
+                }
+                if ($families === []) {
+                    return false;
+                }
+                $family = $product['sku_family_context'] ?? $this->cacheService->getSkuFamilyContext([(int)($product['product_id'] ?? 0)])[(int)($product['product_id'] ?? 0)] ?? [];
+                $variant = isset($product['variant_id']);
+                foreach ($families as $sku) {
+                    if (isset($product['sku']) && $this->filterTextMatches($product['sku'], $sku)
+                        && ($variant || empty($family['has_variants']))) {
+                        return true;
+                    }
+                    if ($variant && isset($family['parent_sku'])
+                        && $this->filterTextMatches($family['parent_sku'], $sku)) {
+                        return true;
                     }
                 }
                 return false;
@@ -2947,6 +2975,28 @@ class PromotionService {
         unset($promotion);
 
         return $activePromotions;
+    }
+
+    private function attachSkuFamilyContext(array $items, array $activePromotions): array {
+        if ($items === []) {
+            return $items;
+        }
+        $needed = false;
+        foreach ($activePromotions as $promotion) {
+            if (PromotionFilters::from($promotion['parsed_filters'] ?? $promotion['filters'] ?? [])->hasSkuFamilies()) {
+                $needed = true;
+                break;
+            }
+        }
+        if (!$needed) {
+            return $items;
+        }
+        $context = $this->cacheService->getSkuFamilyContext(array_column($items, 'product_id'));
+        foreach ($items as &$item) {
+            $item['sku_family_context'] = $context[(int)($item['product_id'] ?? 0)] ?? [];
+        }
+        unset($item);
+        return $items;
     }
 
     private function prefetchPromotionProductExclusions(array $activePromotions, array $items): void {

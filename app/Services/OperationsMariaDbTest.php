@@ -30,6 +30,71 @@ final class OperationsMariaDbTest extends TestCase {
         }
     }
 
+    public function testSkuListParentFamilyMatchesVariantsAndKeepsStoresSeparate(): void {
+        $store = $this->db->getStoreContext();
+        $otherStore = $store . '_other';
+        $api = $this->createStub(BigCommerceAPI::class);
+        $cache = new ProductCacheService($this->db, $api);
+        $service = new PromotionService($this->db, $api);
+        $matcher = new \ReflectionMethod(PromotionService::class, 'productMatchesFilters');
+        $rows = [
+            ['parent', $store, 100, null, 'PARENT'],
+            ['red', $store, 100, 101, 'RED'],
+            ['no_sku', $store, 100, 102, null],
+            ['simple', $store, 200, null, 'SIMPLE'],
+            ['other', $store, 300, 301, 'PARENT'],
+            ['foreign_parent', $otherStore, 100, null, 'FOREIGN'],
+            ['foreign_variant', $otherStore, 100, 103, 'FOREIGN-CHILD'],
+        ];
+        foreach ($rows as [$key, $rowStore, $productId, $variantId, $sku]) {
+            $this->db->query('INSERT INTO products_cache
+                (id, store_hash, type, product_id, variant_id, name, sku, price, cached_at)
+                VALUES (?,?,?,?,?,?,?,?,NOW())', [
+                $store . '_' . $key, $rowStore, $variantId === null ? 'product' : 'variant',
+                $productId, $variantId, $key, $sku, 100,
+            ]);
+        }
+        $family = ['sku' => 'PARENT', 'include_variants' => true];
+        $cases = [
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'sku:in', 'value' => [$family, ['sku' => 'SIMPLE', 'include_variants' => true]]],
+            ]]]], ['red', 'no_sku', 'simple', 'other']],
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'sku:in', 'value' => ['PARENT', 'RED']],
+            ]]]], ['parent', 'red', 'other']],
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'sku:in', 'value' => [$family]],
+            ]]], 'exclude' => ['sku:in' => ['RED']]], ['no_sku', 'other']],
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'sku:in', 'value' => [$family]],
+            ]]], 'exclude' => ['sku:in' => [$family]]], []],
+        ];
+        $check = function (array $filters, array $expected) use ($cache, $service, $matcher, $store): void {
+            $sql = $cache->getProductsByFilters($filters);
+            $all = $cache->getProductsByFilters();
+            $php = array_filter($all, fn(array $row): bool => $matcher->invoke($service, $row, $filters));
+            $keys = static function (array $items) use ($store): array {
+                $keys = array_map(static fn(array $row): string => substr($row['id'], strlen($store) + 1), $items);
+                sort($keys);
+                return $keys;
+            };
+            sort($expected);
+            self::assertSame($expected, $keys($sql));
+            self::assertSame($expected, $keys($php));
+            self::assertCount(count($expected), $sql);
+            self::assertSame(count($expected), $cache->countProductsByFilters($filters));
+        };
+        foreach ($cases as [$filters, $expected]) {
+            $check($filters, $expected);
+        }
+        $this->db->query('INSERT INTO products_cache
+            (id, store_hash, type, product_id, variant_id, name, sku, price, cached_at)
+            VALUES (?,?,?,?,?,?,?,?,NOW())', [
+            $store . '_future', $store, 'variant', 100, 104, 'future', null, 100,
+        ]);
+        $check($cases[0][0], ['red', 'no_sku', 'simple', 'other', 'future']);
+    }
+
     public function testGroupedFiltersSelectTheSameCacheRowsInSqlAndPhp(): void {
         $store = $this->db->getStoreContext();
         $api = $this->createStub(BigCommerceAPI::class);

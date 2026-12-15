@@ -93,6 +93,31 @@ final class PromotionFilters {
         return $this->data['exclude'] ?? [];
     }
 
+    public static function splitSkuValues(array $values): array {
+        $exact = [];
+        $families = [];
+        foreach ($values as $value) {
+            if (is_array($value) && ($value['include_variants'] ?? false) === true) {
+                $families[] = $value['sku'];
+            } else {
+                $exact[] = $value;
+            }
+        }
+        return [$exact, $families];
+    }
+
+    public function hasSkuFamilies(): bool {
+        foreach ($this->groups() as $group) {
+            foreach ($group['rules'] as $rule) {
+                if ($rule['type'] === 'sku:in' && self::splitSkuValues($rule['value'])[1] !== []) {
+                    return true;
+                }
+            }
+        }
+        return isset($this->exclusions()['sku:in'])
+            && self::splitSkuValues($this->exclusions()['sku:in'])[1] !== [];
+    }
+
     public function toArray(): array {
         return $this->data;
     }
@@ -175,6 +200,19 @@ final class PromotionFilters {
                 : ($customField ? [$value] : explode(',', self::readText($value, $type)));
             $normalized = [];
             foreach ($values as $item) {
+                if ($type === 'sku:in' && !$legacy && (is_array($item) || $item instanceof stdClass)) {
+                    $family = self::readMap($item, 'SKU family');
+                    if (count($family) !== 2 || !is_string($family['sku'] ?? null)
+                        || ($family['include_variants'] ?? null) !== true) {
+                        throw new InvalidArgumentException('Invalid SKU family selection.');
+                    }
+                    $sku = trim(self::normalizeText($family['sku']), " '\"");
+                    if ($sku === '') {
+                        throw new InvalidArgumentException('SKU family selection requires a SKU.');
+                    }
+                    $normalized[] = ['sku' => $sku, 'include_variants' => true];
+                    continue;
+                }
                 $item = self::readText($item, $type);
                 if ($type === 'sku:in') {
                     $item = trim($item, " '\"");
@@ -193,7 +231,19 @@ final class PromotionFilters {
                 }
                 $normalized[] = $item;
             }
-            $value = array_values(array_unique($normalized, SORT_STRING));
+            if ($type === 'sku:in') {
+                $seen = [];
+                $value = [];
+                foreach ($normalized as $item) {
+                    $key = is_array($item) ? 'family:' . $item['sku'] : 'exact:' . $item;
+                    if (!isset($seen[$key])) {
+                        $seen[$key] = true;
+                        $value[] = $item;
+                    }
+                }
+            } else {
+                $value = array_values(array_unique($normalized, SORT_STRING));
+            }
             if ($value === []) {
                 return null;
             }

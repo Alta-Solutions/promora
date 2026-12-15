@@ -30,10 +30,10 @@ function renderFilterItem(filter, index, scope) {
     let inputHtml = '';
 
     if (isProductSkuFilter(filter.type)) {
-        const selectedSkus = normalizeTomSelectValues(filter.type, filter.value);
+        const selectedSkus = normalizeProductSkuValues(filter.value);
         inputHtml = typeof renderProductSkuPickerControl === 'function'
             ? renderProductSkuPickerControl(index, scopeAttribute, selectedSkus)
-            : `<input type="text" value="${escapeHtml(selectedSkus.join(', '))}" onchange="updateFilterValue(${index}, this.value, '${scopeAttribute}')" class="form-input">`;
+            : `<input type="text" value="${escapeHtml(selectedSkus.map(item => typeof item === 'string' ? item : item.sku).join(', '))}" onchange="updateFilterValue(${index}, this.value, '${scopeAttribute}')" class="form-input">`;
     } else if (isTomSelectFilter(filter.type)) {
         const selectedIds = new Set(normalizeTomSelectValues(filter.type, filter.value));
         const availableOptions = filter.type === 'categories:in' ? categories
@@ -125,7 +125,8 @@ function initializeFilterEditor(groups, exclusions) {
         const type = normalizeCustomFieldFilterType(filter.type);
         return {
             type,
-            value: isMultiValueFilter(type) ? normalizeTomSelectValues(type, filter.value) : filter.value
+            value: isProductSkuFilter(type) ? normalizeProductSkuValues(filter.value)
+                : (isMultiValueFilter(type) ? normalizeTomSelectValues(type, filter.value) : filter.value)
         };
     };
     currentFilterGroups = groups.map(group => ({
@@ -170,7 +171,7 @@ function updateFilterGroupOperator(scope, operator) {
 function updateFilterScopeWarning() {
     const hasRules = currentFilterGroups.some(group => group.rules.some(rule => {
         if (Array.isArray(rule.value)) {
-            return rule.value.some(value => String(value).trim() !== '');
+            return rule.value.some(value => String(value && typeof value === 'object' ? value.sku ?? '' : value).trim() !== '');
         }
         return rule.value !== null && String(rule.value).trim() !== '';
     }));

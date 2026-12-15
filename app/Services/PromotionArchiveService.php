@@ -420,6 +420,13 @@ class PromotionArchiveService {
     }
 
     private function filterValueText(string $key, $value, array $termNameMaps = []): string {
+        if ($key === 'sku:in' && is_array($value)) {
+            return implode(', ', array_map(static function ($item): string {
+                return is_array($item) && ($item['include_variants'] ?? false)
+                    ? $item['sku'] . ' (including variants)'
+                    : (string)$item;
+            }, $value));
+        }
         if (is_bool($value)) {
             return $value ? 'yes' : 'no';
         }
