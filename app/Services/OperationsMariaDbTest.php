@@ -30,6 +30,167 @@ final class OperationsMariaDbTest extends TestCase {
         }
     }
 
+    public function testGroupedFiltersSelectTheSameCacheRowsInSqlAndPhp(): void {
+        $store = $this->db->getStoreContext();
+        $api = $this->createStub(BigCommerceAPI::class);
+        $cache = new ProductCacheService($this->db, $api);
+        $service = new PromotionService($this->db, $api);
+        $categoryIndex = new \ReflectionProperty(ProductCacheService::class, 'productCategoryIndexAvailable');
+        $matcher = new \ReflectionMethod(PromotionService::class, 'productMatchesFilters');
+        $ids = [];
+
+        foreach ([
+            ['parent', 1, null, 'Parent', 'Parent', 2, 408, 1, 0],
+            ['variant', 1, 11, 'Variant', 'VAR', 2, 408, 1, 0],
+            ['alternate', 2, null, 'Écharpe', 'ALT', 3, 409, 1, 0],
+            ['hidden', 3, null, 'Hidden', 'HIDDEN', 2, 408, 0, 1],
+            ['without_sku', 4, null, 'No SKU', null, null, 410, 1, 0],
+        ] as [$key, $productId, $variantId, $name, $sku, $brand, $category, $visible, $featured]) {
+            $id = $ids[$key] = $store . '_' . $key;
+            $fields = $key === 'alternate' ? [['name' => 'Matérial', 'value' => 'Wool']] : [];
+            $this->db->query(
+                "INSERT INTO products_cache
+                    (id, store_hash, type, product_id, variant_id, name, sku, brand_id, categories, is_visible, is_featured, custom_fields, price, cached_at)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,100,NOW())",
+                [$id, $store, $variantId === null ? 'product' : 'variant', $productId, $variantId, $name, $sku,
+                    $brand, json_encode([$category]), $visible, $featured, json_encode($fields)]
+            );
+            $this->db->query(
+                "INSERT INTO product_category_index (store_hash, cache_row_id, product_id, category_id) VALUES (?,?,?,?)",
+                [$store, $id, $productId, $category]
+            );
+        }
+        $this->db->query(
+            "INSERT INTO product_custom_field_index (store_hash, product_id, field_name, field_value)
+             VALUES (?,2,'Matérial','Wool'),(?,1,'Matérial','Wool')",
+            [$store, $store . '_other']
+        );
+        $this->db->query(
+            "INSERT INTO product_category_index (store_hash, cache_row_id, product_id, category_id) VALUES (?,?,4,408)",
+            [$store . '_other', $ids['without_sku']]
+        );
+        $this->db->query(
+            "INSERT INTO products_cache (id, store_hash, product_id, sku, price, cached_at)
+             VALUES (?,?,9,'ALT',100,NOW())",
+            [$store . '_foreign', $store . '_other']
+        );
+
+        $legacy = [
+            'categories:in' => [408, 409],
+            'brand_id' => '2,3',
+            'is_visible' => true,
+            'sku:in' => [],
+            'exclude' => ['sku:in' => ['alt']],
+        ];
+        $grouped = [
+            'include_groups' => [
+                ['operator' => 'any', 'rules' => [
+                    ['type' => 'sku:in', 'value' => ['alt', 'missing']],
+                    ['type' => 'categories:in', 'value' => [408]],
+                ]],
+                ['operator' => 'all', 'rules' => [['type' => 'is_visible', 'value' => true]]],
+                ['operator' => 'any', 'rules' => [
+                    ['type' => 'categories:in', 'value' => [409]],
+                    ['type' => 'brand_id', 'value' => [2]],
+                ]],
+            ],
+            'exclude' => ['sku:in' => ['var', 'unused'], 'is_featured' => true],
+        ];
+        $rows = $cache->getProductsByFilters();
+        $cases = [
+            [$legacy, [$ids['parent'], $ids['variant']]],
+            [PromotionFilters::from($legacy)->forStorage(), [$ids['parent'], $ids['variant']]],
+            [$grouped, [$ids['parent'], $ids['alternate']]],
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'is_visible', 'value' => false],
+                ['type' => 'is_featured', 'value' => true],
+            ]]]], [$ids['hidden']]],
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'custom_field:Material', 'value' => ['wool', 'cotton']],
+                ['type' => 'name:like', 'value' => 'ech_r'],
+            ]]]], [$ids['alternate']]],
+            [['include_groups' => [['operator' => 'all', 'rules' => [
+                ['type' => 'categories:in', 'value' => [408]],
+            ]]]], [$ids['parent'], $ids['variant'], $ids['hidden']]],
+            [['include_groups' => [], 'exclude' => ['sku:in' => ['ALT'], 'brand_id' => [2]]], [$ids['without_sku']]],
+        ];
+
+        foreach ([true, false] as $useCategoryIndex) {
+            $categoryIndex->setValue($cache, $useCategoryIndex);
+            foreach ($cases as [$filters, $expected]) {
+                $sqlMatches = $cache->getProductsByFilters($filters);
+                $phpMatches = array_filter($rows, fn(array $row): bool => $matcher->invoke($service, $row, $filters));
+                self::assertSame($expected, array_column($sqlMatches, 'id'));
+                self::assertSame($expected, array_column($phpMatches, 'id'));
+                self::assertSame(count($expected), $cache->countProductsByFilters($filters));
+                self::assertSame(count($expected), $cache->getFilterStats($filters)['total_products']);
+            }
+        }
+    }
+
+    public function testLegacyConversionKeepsPreviewCursorAndDoesNotQueueAnActiveSync(): void {
+        $store = $this->db->getStoreContext();
+        $api = $this->createStub(BigCommerceAPI::class);
+        $service = new PromotionService($this->db, $api);
+        $startDate = date('Y-m-d H:i:s', time() - 3600);
+        $endDate = date('Y-m-d H:i:s', time() + 3600);
+        $termsUpdatedAt = '2026-01-02 00:00:00';
+        $legacy = '{"brand_id":[2,3],"sku:in":"","is_visible":true}';
+        $this->db->query(
+            "INSERT INTO promotions (store_hash,name,custom_field_value,discount_percent,start_date,end_date,filters,status,created_at,omnibus_terms_updated_at)
+             VALUES (?,'Legacy','Legacy',20,?,?,?,'active',?,?)",
+            [$store, $startDate, $endDate, $legacy, $termsUpdatedAt, $termsUpdatedAt]
+        );
+        $id = (int)$this->db->lastInsertId();
+        $values = $params = [];
+        foreach (range(1, 101) as $productId) {
+            $values[] = '(?,?,?,\'Fixture product\',2,100,NOW())';
+            array_push($params, $store . '_' . $productId, $store, $productId);
+        }
+        $this->db->query(
+            'INSERT INTO products_cache (id,store_hash,product_id,name,brand_id,price,cached_at) VALUES ' . implode(',', $values),
+            $params
+        );
+        $grouped = ['include_groups' => [['operator' => 'all', 'rules' => [
+            ['type' => 'is_visible', 'value' => true],
+            ['type' => 'brand_id', 'value' => [3, 2]],
+        ]]]];
+        $page = $service->previewPromotionProducts($legacy, 20);
+        self::assertTrue($page['has_more']);
+        self::assertFalse($page['no_inclusion_filters']);
+        self::assertCount(100, $page['products']);
+        $next = $service->previewPromotionProducts($grouped, 20, null, ['cursor' => $page['next_cursor']]);
+        self::assertSame([101], array_column($next['products'], 'product_id'));
+        self::assertFalse($next['has_more']);
+        $unfiltered = $service->previewPromotionProducts(['include_groups' => []], 20);
+        self::assertTrue($unfiltered['no_inclusion_filters']);
+
+        $query = 'SELECT filters, omnibus_terms_updated_at FROM promotions WHERE store_hash = ? AND id = ?';
+        self::assertSame($legacy, $this->db->fetchOne($query, [$store, $id])['filters']);
+        $form = ['discount_percent' => 20, 'start_date' => $startDate, 'end_date' => $endDate, 'filters' => $grouped];
+        $service->updatePromotion($id, $form);
+        $saved = $this->db->fetchOne($query, [$store, $id]);
+        self::assertSame($grouped, json_decode($saved['filters'], true));
+        self::assertSame($termsUpdatedAt, $saved['omnibus_terms_updated_at']);
+        $jobs = 'SELECT COUNT(*) AS total FROM sync_jobs WHERE store_hash = ? AND promotion_id = ?';
+        self::assertSame(0, (int)$this->db->fetchOne($jobs, [$store, $id])['total']);
+
+        $form['filters']['include_groups'][0]['operator'] = 'any';
+        $service->updatePromotion($id, $form);
+        self::assertSame(1, (int)$this->db->fetchOne($jobs, [$store, $id])['total']);
+        self::assertSame($termsUpdatedAt, $this->db->fetchOne($query, [$store, $id])['omnibus_terms_updated_at']);
+
+        $unknown = '{"unrecognized_legacy_key":"some value"}';
+        $this->db->query('UPDATE promotions SET filters = ? WHERE store_hash = ? AND id = ?', [$unknown, $store, $id]);
+        try {
+            $service->updatePromotion($id, $form);
+            self::fail('The unrecognized legacy filter was overwritten.');
+        } catch (\InvalidArgumentException $e) {
+            self::assertStringContainsString('unrecognized_legacy_key', $e->getMessage());
+        }
+        self::assertSame($unknown, $this->db->fetchOne($query, [$store, $id])['filters']);
+    }
+
     public function testManualPriceRequiresDecisionAndRestoresApprovedPriorPrice(): void {
         $store = $this->db->getStoreContext();
         $this->db->query("INSERT INTO bigcommerce_stores(store_hash,access_token,context,installed_at)

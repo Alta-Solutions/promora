@@ -5,6 +5,7 @@ use App\Models\Database;
 use App\Models\Promotion;
 use App\Services\BigCommerceAPI;
 use App\Services\PromotionService;
+use App\Services\PromotionFilters;
 use App\Services\ProductCacheService;
 use App\Support\Csrf;
 use App\Support\StoreSettings;
@@ -95,7 +96,7 @@ class PromotionController {
             } catch (\InvalidArgumentException $e) {
                 http_response_code(422);
                 $formError = $e->getMessage();
-                $formDefaults = $this->buildFormDefaultsFromData($data);
+                $formDefaults = $data;
             }
         }
         
@@ -171,7 +172,7 @@ class PromotionController {
                 $formError = $e->getMessage();
                 $promotion = array_merge(
                     $this->promotionModel->findById($id) ?: ['id' => $id],
-                    $this->buildFormDefaultsFromData($data)
+                    $data
                 );
             }
         }
@@ -216,10 +217,10 @@ class PromotionController {
             return;
         }
         
-        $filters = $this->getSubmittedFilters();
         $discountPercent = floatval($_POST['discount_percent'] ?? 0);
         
         try {
+            $filters = $this->getSubmittedFilters();
             $preview = $this->promotionService->previewPromotionProducts(
                 $filters,
                 $discountPercent,
@@ -255,11 +256,12 @@ class PromotionController {
             return;
         }
         
-        $filters = $this->getSubmittedFilters();
-        
         try {
-            $stats = $this->promotionService->getFilterStats($filters);
+            $stats = $this->promotionService->getFilterStats($this->getSubmittedFilters());
             echo json_encode(['success' => true, 'data' => $stats]);
+        } catch (\InvalidArgumentException $e) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'error' => $e->getMessage()]);
         } catch (\Exception $e) {
             echo json_encode(['success' => false, 'error' => $e->getMessage()]);
         }
@@ -335,7 +337,7 @@ class PromotionController {
             'start_date' => $_POST['start_date'] ?? date('Y-m-d H:i:s'),
             'end_date' => $_POST['end_date'] ?? date('Y-m-d H:i:s', strtotime('+7 days')),
             'priority' => $_POST['priority'] ?? 0,
-            'filters' => $this->getSubmittedFilters(),
+            'filters' => $_POST['filters'] ?? '{}',
             'color' => $_POST['color'] ?? '#3b82f6',
             'description' => $_POST['description'] ?? ''
         ];
@@ -376,12 +378,6 @@ class PromotionController {
         $duplicate['filters'] = $promotion['filters'] ?? '{}';
 
         return $duplicate;
-    }
-
-    private function buildFormDefaultsFromData(array $data): array {
-        $defaults = $data;
-        $defaults['filters'] = json_encode($data['filters'] ?? [], JSON_UNESCAPED_UNICODE);
-        return $defaults;
     }
 
     private function issueCreateSubmissionToken(): string {
@@ -481,87 +477,8 @@ class PromotionController {
         return is_scalar($value) ? (string)$value : $default;
     }
 
-    private function getSubmittedFilters() {
-        $filters = json_decode($_POST['filters'] ?? '{}', true);
-        return $this->normalizeFilters(is_array($filters) ? $filters : []);
-    }
-
-    private function normalizeFilters(array $filters) {
-        $normalizedFilters = [];
-
-        foreach ($filters as $key => $value) {
-            if ($key === 'exclude' && is_array($value)) {
-                $normalizedExcludeFilters = $this->normalizeFilters($value);
-                if (!empty($normalizedExcludeFilters)) {
-                    $normalizedFilters['exclude'] = $normalizedExcludeFilters;
-                }
-                continue;
-            }
-
-            if ($key === '_manual_unblocked_items') {
-                $items = is_array($value) ? $value : [$value];
-                $items = array_values(array_filter(array_map(static function ($item): string {
-                    return trim((string)$item);
-                }, $items), static function (string $item): bool {
-                    return preg_match('/^[pv]_\d+$/', $item) === 1;
-                }));
-
-                if (!empty($items)) {
-                    $normalizedFilters[$key] = array_values(array_unique($items));
-                }
-                continue;
-            }
-
-            if ($key === '_block_below_cost_price') {
-                if (filter_var($value, FILTER_VALIDATE_BOOLEAN)) {
-                    $normalizedFilters[$key] = true;
-                }
-                continue;
-            }
-
-            $normalizedKey = $key;
-
-            if (strpos($key, 'custom_field:') === 0) {
-                $normalizedKey = 'custom_field:' . $this->normalizeEscapedUnicodeString(substr($key, 13));
-            }
-
-            if (
-                in_array($key, ['categories:in', 'brand_id', 'sku:in'], true) ||
-                (strpos($key, 'custom_field:') === 0 && is_array($value))
-            ) {
-                $normalizedFilters[$normalizedKey] = $this->normalizeMultiSelectFilterValues($value);
-            } else {
-                $normalizedFilters[$normalizedKey] = is_string($value)
-                    ? $this->normalizeEscapedUnicodeString(trim($value))
-                    : $value;
-            }
-        }
-
-        if (empty($normalizedFilters['_block_below_cost_price'])) {
-            unset($normalizedFilters['_manual_unblocked_items']);
-        }
-
-        return $normalizedFilters;
-    }
-
-    private function normalizeMultiSelectFilterValues($value) {
-        if (is_array($value)) {
-            return array_values(array_filter(array_map(function($item) {
-                return $this->normalizeEscapedUnicodeString(trim((string)$item));
-            }, $value), function($item) {
-                return $item !== '';
-            }));
-        }
-
-        if ($value === null || $value === '') {
-            return [];
-        }
-
-        return array_values(array_filter(array_map(function($item) {
-            return $this->normalizeEscapedUnicodeString(trim((string)$item));
-        }, explode(',', (string)$value)), function($item) {
-            return $item !== '';
-        }));
+    private function getSubmittedFilters(): array {
+        return PromotionFilters::from($_POST['filters'] ?? '{}')->forStorage();
     }
 
     private function normalizeEscapedUnicodeString(string $value): string {

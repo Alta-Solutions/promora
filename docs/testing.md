@@ -20,6 +20,7 @@ vendor\bin\phpunit.bat app\Services\PriceLoggerTest.php
 vendor\bin\phpunit.bat app\Services\OmnibusSyncServiceTest.php
 vendor\bin\phpunit.bat app\Services\PromotionServiceOmnibusValidationTest.php
 vendor\bin\phpunit.bat app\Services\PromotionArchiveServiceTest.php
+vendor\bin\phpunit.bat app\Services\PromotionFiltersTest.php
 ```
 
 Run a grouped set:
@@ -83,3 +84,14 @@ test process. Optional credentials are `PROMORA_TEST_USER` and
 The fixture covers parent ownership, operator decisions, lost-response recovery,
 partial correction finalization, expiring leases on two independent connections,
 retention across stores, interrupted catalog refresh and grouped history parity.
+
+Promotion filter group integration tests compare cache selection, counts, stats
+and PHP candidate matching for parent and variant rows with and without the
+category index. They also exercise preview pagination across equivalent formats
+and verify that saving a legacy promotion as a group schedules sync only when the
+rules change. Run those cases with the same MariaDB fixture.
+
+```powershell
+vendor\bin\phpunit.bat app\Services\OperationsMariaDbTest.php --filter 'GroupedFilters|LegacyConversion'
+node --check public/js/promotion-filter-editor.js
+```

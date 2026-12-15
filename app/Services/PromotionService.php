@@ -21,8 +21,7 @@ class PromotionService {
     private $priceHistoryHasVariantId;
     private $promotionProductExclusionMap = null;
     private const API_PRODUCT_LIMIT = 250;
-    private const BLOCK_BELOW_COST_PRICE_FILTER_KEY = '_block_below_cost_price';
-    private const MANUAL_UNBLOCK_FILTER_KEY = '_manual_unblocked_items';
+    private array $filterTextComparisons = [];
     private const COST_PRICE_BLOCK_ENABLED_ITEM_FLAG = '_cost_price_block_enabled';
     private const MANUAL_UNBLOCK_ITEM_FLAG = '_manual_cost_price_unblock';
     private const CHANGE_TYPE_STANDARD = 'standard';
@@ -165,7 +164,8 @@ class PromotionService {
         $sql = "INSERT INTO promotions (store_hash, name, custom_field_value, discount_percent, start_date, end_date, priority, filters, status, color, description, created_at, omnibus_terms_updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())";
         
-        $filtersJson = is_array($data['filters']) ? json_encode($data['filters']) : $data['filters'];
+        $data['filters'] = PromotionFilters::from($data['filters'] ?? [])->forStorage();
+        $filtersJson = json_encode($data['filters'], JSON_THROW_ON_ERROR);
         
         $this->db->query($sql, [
             $this->storeHash,
@@ -199,6 +199,11 @@ class PromotionService {
         $data['discount_percent'] = $this->validateDiscountPercent($data['discount_percent'] ?? null);
         $status = $this->determinePromotionStatus($data['start_date'] ?? null, $data['end_date'] ?? null);
         $data['status'] = $status;
+        if (array_key_exists('filters', $data)) {
+            // Reject a conversion that would discard an unrecognized saved rule.
+            PromotionFilters::from($existingPromotion['filters'] ?? []);
+            $data['filters'] = PromotionFilters::from($data['filters'])->forStorage();
+        }
         $syncRelevantChanges = $this->hasPromotionSyncRelevantChanges($existingPromotion, $data);
         $omnibusTermsChanged = $this->hasPromotionOmnibusTermsChanged($existingPromotion, $data);
         $correctionRevision = $this->validateActiveDiscountCorrectionRequest(
@@ -215,7 +220,7 @@ class PromotionService {
             : $this->savePromotionUpdateWithCorrectionRevision($promotionId, $data, $correctionRevision);
 
         if ($status === 'active' && $syncRelevantChanges) {
-            $this->queueActivationJobsForPromotion($promotionId, $data['filters'] ?? []);
+            $this->queueActivationJobsForPromotion($promotionId, $data['filters'] ?? $existingPromotion['filters'] ?? []);
         } else {
             $appliedProducts = $this->countPromotionProducts($promotionId);
             if ($this->shouldQueueCleanupAfterPromotionUpdate($status, $appliedProducts)) {
@@ -277,12 +282,7 @@ class PromotionService {
     }
 
     private function queueJobForPromotion(QueueService $queue, $promotionId, $filters): void {
-        $filtersArray = is_array($filters) ? $filters : json_decode($filters, true);
-        if (!is_array($filtersArray)) {
-            $filtersArray = [];
-        }
-
-        $totalItems = $this->cacheService->countProductsByFilters($filtersArray);
+        $totalItems = $this->cacheService->countProductsByFilters($filters);
 
         // Kreiramo posao odmah
         $queue->createJobIfNotOpen('sync_promotion', $promotionId, $totalItems > 0 ? $totalItems : 1);
@@ -491,6 +491,7 @@ class PromotionService {
      */
     public function previewPromotionProducts($filters, $discountPercent, $referenceAt = null, array $context = []) {
         $discountPercent = $this->validateDiscountPercent($discountPercent);
+        $parsedFilters = PromotionFilters::from($filters);
         $costPriceBlockEnabled = $this->isCostPriceBlockingEnabledFromFilters($filters);
         $manualUnblockedItems = $this->getManualUnblockedItemKeysFromFilters($filters);
         $previewContext = $context + [
@@ -553,6 +554,7 @@ class PromotionService {
             'total_savings' => $pageSavings,
             'next_cursor' => $hasMore ? $this->encodePreviewCursor(end($items), $filters, $search) : null,
             'has_more' => $hasMore,
+            'no_inclusion_filters' => $parsedFilters->groups() === [],
             'page_total_invalid_products' => $pageInvalidProducts,
             'page_total_savings' => $pageSavings,
             'products' => $preview
@@ -611,7 +613,7 @@ class PromotionService {
     private function buildPreviewCursorFingerprint($filters, string $search): string {
         return hash('sha256', implode('|', [
             (string)$this->storeHash,
-            $this->normalizeFiltersForComparison($filters),
+            PromotionFilters::from($filters)->fingerprint(),
             $this->normalizePreviewSearch($search),
         ]));
     }
@@ -931,7 +933,7 @@ class PromotionService {
         $promotion = $this->promotionModel->findById($promotionId);
         if (!$promotion) throw new \Exception("Promocija nije pronađena.");
 
-        $filters = json_decode($promotion['filters'], true);
+        $filters = PromotionFilters::from($promotion['filters']);
         $activePromotions = $this->normalizeActivePromotionsForBatch($this->promotionModel->findActive());
         $reconciliationResult = ['changed' => 0, 'omnibus_product_ids' => []];
         if ($offset === 0 && ($cursor === null || isset($cursor['reconcile_after']))) {
@@ -1621,9 +1623,7 @@ class PromotionService {
                 continue;
             }
 
-            $filters = is_array($promo['filters'] ?? null)
-                ? $promo['filters']
-                : (json_decode($promo['filters'] ?? '[]', true) ?: []);
+            $filters = $promo['parsed_filters'] ?? $promo['filters'] ?? [];
             if (!$this->productMatchesFilters($product, $filters)) {
                 continue;
             }
@@ -2387,8 +2387,8 @@ class PromotionService {
 
         if (
             array_key_exists('filters', $newData)
-            && $this->normalizeFiltersForComparison($existingPromotion['filters'] ?? [])
-                !== $this->normalizeFiltersForComparison($newData['filters'] ?? [])
+            && PromotionFilters::from($existingPromotion['filters'] ?? [])->fingerprint()
+                !== PromotionFilters::from($newData['filters'] ?? [])->fingerprint()
         ) {
             return true;
         }
@@ -2409,48 +2409,6 @@ class PromotionService {
         return $dateTime ? $dateTime->format('Y-m-d H:i') : null;
     }
 
-    private function normalizeFiltersForComparison($filters, bool $includeSyncControls = true): string {
-        if (is_string($filters)) {
-            $decoded = json_decode($filters, true);
-            $filters = is_array($decoded) ? $decoded : [];
-        }
-
-        if (!is_array($filters)) {
-            $filters = [];
-        }
-
-        if (!$includeSyncControls) {
-            unset($filters[self::BLOCK_BELOW_COST_PRICE_FILTER_KEY]);
-            unset($filters[self::MANUAL_UNBLOCK_FILTER_KEY]);
-        }
-
-        $normalized = $this->sortFilterValueForComparison($filters);
-        return json_encode($normalized, JSON_UNESCAPED_UNICODE);
-    }
-
-    private function sortFilterValueForComparison($value) {
-        if (!is_array($value)) {
-            return $value;
-        }
-
-        $isList = array_keys($value) === range(0, count($value) - 1);
-        if ($isList) {
-            $normalizedList = array_map([$this, 'sortFilterValueForComparison'], $value);
-            usort($normalizedList, static function ($left, $right): int {
-                return strcmp(json_encode($left, JSON_UNESCAPED_UNICODE), json_encode($right, JSON_UNESCAPED_UNICODE));
-            });
-
-            return $normalizedList;
-        }
-
-        ksort($value);
-        foreach ($value as $key => $item) {
-            $value[$key] = $this->sortFilterValueForComparison($item);
-        }
-
-        return $value;
-    }
-
     private function translateMessage(string $key, array $replace, string $fallback): string {
         if (!function_exists('trans')) {
             return $fallback;
@@ -2469,7 +2427,7 @@ class PromotionService {
         $bestPromo = null;
 
         foreach ($activePromotions as $promo) {
-            $filters = json_decode($promo['filters'], true) ?: [];
+            $filters = $promo['parsed_filters'] ?? $promo['filters'] ?? [];
             
             // Provera da li proizvod ispunjava uslove ove promocije
             if ($this->productMatchesFilters($product, $filters)) {
@@ -2485,132 +2443,118 @@ class PromotionService {
      * Proverava da li proizvod (PHP niz) odgovara filterima.
      * Ovo je PHP ekvivalent SQL WHERE klauzula iz ProductCacheService.
      */
-    private function productMatchesFilters($product, $filters) {
-        if (!is_array($filters)) {
-            return true;
-        }
+    private function productMatchesFilters(array $product, $filters): bool {
+        $filters = PromotionFilters::from($filters);
 
-        $excludeFilters = [];
-        if (isset($filters['exclude']) && is_array($filters['exclude'])) {
-            $excludeFilters = $filters['exclude'];
-            unset($filters['exclude']);
-        }
-
-        foreach ($filters as $key => $value) {
-            if ($key === 'exclude') {
-                continue;
-            }
-
-            if (empty($value) && $value !== '0' && $value !== 0) continue;
-
-            if (strpos($key, 'custom_field:') === 0) {
-                $fieldName = $this->normalizeEscapedUnicodeString(substr($key, 13));
-                $productFields = $product['custom_fields'] ?? [];
-                if (is_string($productFields)) $productFields = json_decode($productFields, true);
-                if (!is_array($productFields)) $productFields = [];
-
-                $requiredValues = is_array($value) ? $value : [$value];
-                $requiredValues = array_values(array_filter(array_map(function($item) {
-                    return $this->normalizeEscapedUnicodeString((string)$item);
-                }, $requiredValues), function($item) {
-                    return $item !== '';
-                }));
-
-                $match = false;
-                foreach ($productFields as $field) {
-                    $normalizedFieldName = $this->normalizeEscapedUnicodeString((string)($field['name'] ?? ''));
-                    $normalizedFieldValue = $this->normalizeEscapedUnicodeString((string)($field['value'] ?? ''));
-
-                    if ($normalizedFieldName === $fieldName && in_array($normalizedFieldValue, $requiredValues, true)) {
-                        $match = true;
-                        break;
-                    }
+        foreach ($filters->groups() as $group) {
+            $requireAll = $group['operator'] === 'all';
+            $matched = $requireAll;
+            foreach ($group['rules'] as $rule) {
+                $ruleMatches = $this->productMatchesFilterRule($product, $rule['type'], $rule['value']);
+                if ($ruleMatches !== $requireAll) {
+                    $matched = $ruleMatches;
+                    break;
                 }
-
-                if (!$match) return false;
-                continue;
             }
-
-            switch ($key) {
-                case 'brand_id':
-                    $requiredBrands = is_array($value) ? $value : explode(',', (string)$value);
-                    $requiredBrands = array_values(array_filter(array_map(function($brandId) {
-                        return trim((string)$brandId);
-                    }, $requiredBrands), function($brandId) {
-                        return $brandId !== '';
-                    }));
-
-                    if (!in_array((string)($product['brand_id'] ?? ''), $requiredBrands, true)) return false;
-                    break;
-                case 'categories:in':
-                    $productCats = $product['categories'] ?? [];
-                    if (is_string($productCats)) $productCats = json_decode($productCats, true);
-                    
-                    $requiredCats = is_array($value) ? $value : explode(',', $value);
-                    // Proveri presek nizova (da li ima bar jednu zajedničku kategoriju)
-                    if (empty(array_intersect($productCats, $requiredCats))) return false;
-                    break;
-                case 'price:min':
-                    if (!isset($product['price']) || $product['price'] === '' || (float)$product['price'] < (float)$value) return false;
-                    break;
-                case 'price:max':
-                    if (!isset($product['price']) || $product['price'] === '' || (float)$product['price'] > (float)$value) return false;
-                    break;
-                case 'product_id':
-                    if ((int)$product['product_id'] !== (int)$value) return false;
-                    break;
-                case 'inventory_level:min':
-                    if ((int)$product['inventory_level'] < (int)$value) return false;
-                    break;
-                case 'is_visible':
-                    if ((bool)$product['is_visible'] !== (bool)$value) return false;
-                    break;
-                case 'is_featured':
-                    if ((bool)$product['is_featured'] !== (bool)$value) return false;
-                    break;
-                case 'sku':
-                    if ($product['sku'] !== $value) return false;
-                    break;
-                case 'sku:in':
-                    $skuArray = is_array($value) ? $value : explode(',', $value);
-                    // Očistimo potencijalne navodnike i prazna mesta kao u SQL-u
-                    $skuArray = array_map(function($item) {
-                        return trim($item, " '\"");
-                    }, $skuArray);
-                    // Ako SKU proizvoda nije u nizu traženih SKU-ova, ne poklapa se
-                    if (!in_array(trim($product['sku'] ?? ''), $skuArray)) return false;
-                    break;
-                case 'name:like':
-                    if (stripos($product['name'] ?? '', (string)$value) === false) return false;
-                    break;
+            if (!$matched) {
+                return false;
             }
         }
 
-        if ($this->productMatchesAnyExcludeFilter($product, $excludeFilters)) {
-            return false;
+        foreach ($filters->exclusions() as $type => $value) {
+            if ($this->productMatchesFilterRule($product, $type, $value)) {
+                return false;
+            }
         }
 
         return true;
     }
 
-    private function productMatchesAnyExcludeFilter($product, array $excludeFilters): bool {
-        foreach ($excludeFilters as $key => $value) {
-            if ($key === 'exclude' || (empty($value) && $value !== '0' && $value !== 0)) {
-                continue;
+    private function productMatchesFilterRule(array $product, string $type, $value): bool {
+        if (strncmp($type, 'custom_field:', 13) === 0) {
+            $name = substr($type, 13);
+            foreach ($this->decodeCachedFilterList($product['custom_fields'] ?? null) as $field) {
+                $fieldName = PromotionFilters::normalizeText((string)($field['name'] ?? ''));
+                $fieldValue = PromotionFilters::normalizeText((string)($field['value'] ?? ''));
+                if ($this->filterTextMatches($fieldName, $name)) {
+                    foreach ($value as $requiredValue) {
+                        if ($this->filterTextMatches($fieldValue, $requiredValue)) {
+                            return true;
+                        }
+                    }
+                }
             }
+            return false;
+        }
 
-            if ($this->productMatchesFilters($product, [$key => $value])) {
-                return true;
+        switch ($type) {
+            case 'categories:in':
+                $categories = $this->decodeCachedFilterList($product['categories'] ?? null);
+                return (bool)array_intersect(array_map('intval', $categories), $value);
+            case 'brand_id':
+                return isset($product['brand_id']) && in_array((int)$product['brand_id'], $value, true);
+            case 'product_id':
+                return isset($product[$type]) && (int)$product[$type] === $value;
+            case 'is_visible':
+            case 'is_featured':
+                return isset($product[$type]) && (int)$product[$type] === (int)$value;
+            case 'price:min':
+                return isset($product['price']) && (float)$product['price'] >= $value;
+            case 'price:max':
+                return isset($product['price']) && (float)$product['price'] <= $value;
+            case 'inventory_level:min':
+                return isset($product['inventory_level']) && $product['inventory_level'] >= $value;
+            case 'sku':
+            case 'sku:in':
+                if (isset($product['sku'])) {
+                    foreach ((array)$value as $sku) {
+                        if ($this->filterTextMatches($product['sku'], $sku)) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            case 'name:like':
+                return isset($product['name']) && $this->filterTextMatches($product['name'], $value, true);
+        }
+
+        throw new \LogicException('Missing PHP predicate for promotion filter ' . $type);
+    }
+
+    private function decodeCachedFilterList($value): array {
+        $value = is_string($value) ? json_decode($value, true) : $value;
+        return is_array($value) ? $value : [];
+    }
+
+    private function filterTextMatches(string $actual, string $expected, bool $like = false): bool {
+        if (!$like && $actual === $expected) {
+            return true;
+        }
+
+        if (preg_match('/^[ -~]*$/D', $actual) && preg_match('/^[ -~]*$/D', $expected)) {
+            if (!$like) {
+                return strcasecmp(rtrim($actual, ' '), rtrim($expected, ' ')) === 0;
+            }
+            if (strpbrk($expected, "%_\\") === false) {
+                return stripos($actual, $expected) !== false;
             }
         }
 
-        return false;
-    }
-
-    private function normalizeEscapedUnicodeString(string $value): string {
-        return preg_replace_callback('/\\\\u([0-9a-fA-F]{4})/', function($matches) {
-            return json_decode('"\\u' . $matches[1] . '"');
-        }, trim($value));
+        // Use the cache collation for Unicode comparisons and SQL LIKE patterns.
+        $key = ($like ? 'like:' : 'equals:') . serialize([$actual, $expected]);
+        if (!array_key_exists($key, $this->filterTextComparisons)) {
+            if (count($this->filterTextComparisons) >= 2048) {
+                $this->filterTextComparisons = [];
+            }
+            $operator = $like ? 'LIKE' : '=';
+            $row = $this->db->fetchOne(
+                "SELECT (CONVERT(? USING utf8mb4) COLLATE utf8mb4_unicode_ci)
+                        $operator CONVERT(? USING utf8mb4) AS matched",
+                [$actual, $like ? '%' . $expected . '%' : $expected]
+            );
+            $this->filterTextComparisons[$key] = !empty($row['matched']);
+        }
+        return $this->filterTextComparisons[$key];
     }
 
     /**
@@ -2929,10 +2873,7 @@ class PromotionService {
 
     private function normalizeActivePromotionsForBatch(array $activePromotions): array {
         foreach ($activePromotions as &$promotion) {
-            if (isset($promotion['filters']) && is_string($promotion['filters'])) {
-                $decoded = json_decode($promotion['filters'], true);
-                $promotion['filters'] = is_array($decoded) ? $decoded : [];
-            }
+            $promotion['parsed_filters'] = PromotionFilters::from($promotion['filters'] ?? []);
         }
         unset($promotion);
 
@@ -3047,7 +2988,7 @@ class PromotionService {
             return false;
         }
 
-        return !empty($filters[self::BLOCK_BELOW_COST_PRICE_FILTER_KEY]);
+        return !empty($filters[PromotionFilters::BLOCK_BELOW_COST]);
     }
 
     private function getManualUnblockedItemKeysFromFilters($filters): array {
@@ -3060,7 +3001,7 @@ class PromotionService {
             return [];
         }
 
-        $keys = $filters[self::MANUAL_UNBLOCK_FILTER_KEY] ?? [];
+        $keys = $filters[PromotionFilters::MANUAL_UNBLOCK] ?? [];
         if (!is_array($keys)) {
             $keys = [$keys];
         }

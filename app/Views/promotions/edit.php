@@ -1,25 +1,6 @@
 <?php
-$filters = json_decode($promotion['filters'] ?? '{}', true);
-if (!is_array($filters)) {
-    $filters = [];
-}
-
-$excludeFilters = [];
-if (isset($filters['exclude']) && is_array($filters['exclude'])) {
-    $excludeFilters = $filters['exclude'];
-    unset($filters['exclude']);
-}
-
-$manualUnblockedItems = [];
-if (isset($filters['_manual_unblocked_items'])) {
-    $manualUnblockedItems = is_array($filters['_manual_unblocked_items'])
-        ? array_values(array_filter(array_map('strval', $filters['_manual_unblocked_items'])))
-        : [];
-    unset($filters['_manual_unblocked_items']);
-}
-
-$blockBelowCostPrice = !empty($filters['_block_below_cost_price']);
-unset($filters['_block_below_cost_price']);
+$formFilterJson = $promotion['filters'] ?? '{}';
+require __DIR__ . '/filter_form_state.php';
 
 $startDateTime = strtotime($promotion['start_date']);
 $endDateTime = strtotime($promotion['end_date']);
@@ -195,10 +176,18 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
                         <span><?= trans_e('promotions.filters.include_question') ?></span>
                         <span class="promotion-info-dot" title="<?= trans_e('promotions.filters.include_help') ?>">i</span>
                     </div>
+                    <?php if ($filterConfigurationError !== ''): ?>
+                        <p class="promotion-form-error" role="alert"><?= htmlspecialchars($filterConfigurationError, ENT_QUOTES, 'UTF-8') ?></p>
+                    <?php endif; ?>
                     <div id="filter-list"></div>
-                    <button type="button" onclick="addFilter()" class="promotion-add-filter-button">
-                        <?= trans_e('promotions.filters.add_condition') ?>
-                    </button>
+                    <?php if ($filterConfigurationError === ''): ?>
+                        <button type="button" id="add-filter-group" onclick="addFilterGroup()" class="promotion-add-filter-button">
+                            <?= trans_e('promotions.filters.add_group') ?>
+                        </button>
+                    <?php endif; ?>
+                    <p id="promotion-filter-scope-warning" class="promotion-filter-scope-warning" role="status" hidden>
+                        <?= trans_e('promotions.filters.full_catalog_warning') ?>
+                    </p>
                 </div>
 
                 <div class="promotion-filter-box promotion-filter-box-exclude">
@@ -207,7 +196,7 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
                         <span class="promotion-info-dot" title="<?= trans_e('promotions.filters.exclude_help') ?>">i</span>
                     </div>
                     <div id="exclude-filter-list"></div>
-                    <button type="button" onclick="addFilter('exclude')" class="promotion-add-filter-button promotion-add-filter-button-exclude">
+                    <button type="button" onclick="addFilter('exclude')" <?= $filterConfigurationError !== '' ? 'disabled' : '' ?> class="promotion-add-filter-button promotion-add-filter-button-exclude">
                         <?= trans_e('promotions.filters.add_exclude_condition') ?>
                     </button>
                 </div>
@@ -216,14 +205,14 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
 
                 <div class="promotion-form-actions">
                     <a href="?route=promotions" class="btn btn-secondary"><?= trans_e('common.cancel') ?></a>
-                    <button type="submit" class="btn btn-primary"><?= trans_e('common.save_changes') ?></button>
+                    <button type="submit" class="btn btn-primary" <?= $filterConfigurationError !== '' ? 'disabled' : '' ?>><?= trans_e('common.save_changes') ?></button>
                 </div>
             </section>
 
             <section class="promotion-card promotion-preview-card">
                 <div class="promotion-preview-header">
                     <h3 class="promotion-card-title"><?= trans_e('promotions.preview.title') ?> (<span id="preview-count">0</span>)</h3>
-                    <button type="button" onclick="updatePreview()" class="btn btn-secondary promotion-refresh-button">
+                    <button type="button" onclick="updatePreview()" <?= $filterConfigurationError !== '' ? 'disabled' : '' ?> class="btn btn-secondary promotion-refresh-button">
                         <?= trans_e('promotions.preview.refresh_list') ?>
                     </button>
                 </div>
@@ -232,6 +221,10 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
                     <input type="search" id="preview-search" class="form-input promotion-preview-search" placeholder="<?= trans_e('promotions.preview.search_placeholder') ?>">
                     <button type="button" id="preview-load-more" class="btn btn-secondary promotion-preview-load-more" hidden>Load more</button>
                 </div>
+
+                <p id="promotion-preview-scope-warning" class="promotion-filter-scope-warning" role="status" hidden>
+                    <?= trans_e('promotions.filters.full_catalog_warning') ?>
+                </p>
 
                 <div class="promotion-preview-table-wrap">
                     <table class="table promotion-preview-table">
@@ -248,7 +241,7 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
                             </tr>
                         </thead>
                         <tbody id="preview-table-body">
-                            <tr><td colspan="8" class="promotion-preview-empty"><?= trans_e('promotions.preview.empty_loading') ?></td></tr>
+                            <tr><td colspan="8" class="promotion-preview-empty"><?= trans_e($filterConfigurationError === '' ? 'promotions.preview.empty_loading' : 'promotions.filters.preview_unavailable') ?></td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -261,12 +254,9 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
 let categories = <?= json_encode($categories) ?>;
 let brands = <?= json_encode($brands) ?>;
 let allowedCustomFields = <?= json_encode($allowedCustomFields) ?>;
-let currentFilters = <?= json_encode(array_map(function($key, $value) {
-    return ['type' => $key, 'value' => $value];
-}, array_keys($filters), array_values($filters))) ?>;
-let currentExcludeFilters = <?= json_encode(array_map(function($key, $value) {
-    return ['type' => $key, 'value' => $value];
-}, array_keys($excludeFilters), array_values($excludeFilters))) ?>;
+const initialFilterGroups = <?= json_encode($includeGroups, $filterJsonFlags) ?>;
+const initialExcludeFilters = <?= json_encode($excludeFilters, $filterJsonFlags) ?>;
+const hasFilterConfigurationError = <?= json_encode($filterConfigurationError !== '') ?>;
 const csrfToken = <?= json_encode(\App\Support\Csrf::token()) ?>;
 let tomSelectInstances = {};
 let customFieldOptionsCache = {};
@@ -838,212 +828,17 @@ function initializeTomSelectInstances() {
     });
 }
 
-currentFilters = currentFilters.map(filter => ({
-    ...filter,
-    type: normalizeCustomFieldFilterType(filter.type),
-    value: isMultiValueFilter(normalizeCustomFieldFilterType(filter.type))
-        ? normalizeTomSelectValues(normalizeCustomFieldFilterType(filter.type), filter.value)
-        : filter.value
-}));
-
-currentExcludeFilters = currentExcludeFilters.map(filter => ({
-    ...filter,
-    type: normalizeCustomFieldFilterType(filter.type),
-    value: isMultiValueFilter(normalizeCustomFieldFilterType(filter.type))
-        ? normalizeTomSelectValues(normalizeCustomFieldFilterType(filter.type), filter.value)
-        : filter.value
-}));
-
-function getFilterCollection(scope = 'include') {
-    return scope === 'exclude' ? currentExcludeFilters : currentFilters;
-}
-
-function addFilter(scope = 'include') {
-    getFilterCollection(scope).push({ type: 'is_visible', value: getDefaultFilterValue('is_visible') });
-    renderFilters();
-    schedulePreviewUpdate();
-}
-
-function removeFilter(index, scope = 'include') {
-    getFilterCollection(scope).splice(index, 1);
-    renderFilters();
-    schedulePreviewUpdate();
-}
-
-function updateFilterType(index, type, scope = 'include') {
-    const filterCollection = getFilterCollection(scope);
-    if (!filterCollection[index]) {
-        return;
-    }
-
-    filterCollection[index].type = type;
-    filterCollection[index].value = getDefaultFilterValue(type);
-    renderFilters();
-    schedulePreviewUpdate();
-}
-
-function updateFilterValue(index, value, scope = 'include') {
-    const filterCollection = getFilterCollection(scope);
-    if (!filterCollection[index]) {
-        return;
-    }
-
-    filterCollection[index].value = value;
-    schedulePreviewUpdate();
-}
-
-function renderFilters() {
-    destroyTomSelectInstances();
-
-    let filterTypes = [
-        { value: 'categories:in', label: appT('promotions.filters.categories') },
-        { value: 'brand_id', label: appT('promotions.filters.brand') },
-        { value: 'price:min', label: appT('promotions.filters.price_min') },
-        { value: 'price:max', label: appT('promotions.filters.price_max') },
-        { value: 'is_visible', label: appT('promotions.filters.visible') },
-        { value: 'is_featured', label: appT('promotions.filters.featured') },
-        { value: 'inventory_level:min', label: appT('promotions.filters.inventory_min') },
-        { value: 'sku:in', label: appT('promotions.filters.sku') }
-    ];
-
-    if (allowedCustomFields.length > 0) {
-        allowedCustomFields.forEach(fieldName => {
-            filterTypes.push({
-                value: 'custom_field:' + fieldName, 
-                label: appT('promotions.filters.attribute_prefix') + fieldName
-            });
-        });
-    }
-
-    const renderFilterItems = (filterCollection, scope = 'include') => {
-        const scopeAttribute = escapeHtml(scope);
-
-        return filterCollection.map((filter, index) => {
-        let inputHtml = '';
-        
-        if (isProductSkuFilter(filter.type)) {
-            const selectedSkus = normalizeTomSelectValues(filter.type, filter.value);
-            inputHtml = typeof renderProductSkuPickerControl === 'function'
-                ? renderProductSkuPickerControl(index, scopeAttribute, selectedSkus)
-                : `<input type="text" value="${escapeHtml(selectedSkus.join(', '))}" onchange="updateFilterValue(${index}, this.value, '${scopeAttribute}')" class="form-input">`;
-        } else if (isTomSelectFilter(filter.type)) {
-            const selectedIds = new Set(normalizeTomSelectValues(filter.type, filter.value));
-            const options = filter.type === 'categories:in'
-                ? categories
-                : (filter.type === 'brand_id' ? brands : selectedIds.size > 0
-                    ? Array.from(selectedIds).map(value => ({
-                        id: value,
-                        name: value,
-                        value: value,
-                        label: value,
-                        sku: value
-                    }))
-                    : []);
-            const placeholder = filter.type === 'categories:in'
-                ? appT('promotions.filters.categories_placeholder')
-                : (filter.type === 'brand_id'
-                    ? appT('promotions.filters.brands_placeholder')
-                    : (isProductSkuFilter(filter.type) ? appT('promotions.filters.products_placeholder') : appT('promotions.filters.values_placeholder')));
-            const removeTitle = filter.type === 'categories:in'
-                ? appT('promotions.filters.remove_category')
-                : (filter.type === 'brand_id'
-                    ? appT('promotions.filters.remove_brand')
-                    : (isProductSkuFilter(filter.type) ? appT('promotions.filters.remove_product') : appT('promotions.filters.remove_value')));
-
-            inputHtml = `
-                <select
-                    multiple
-                    class="js-filter-multiselect"
-                    data-filter-index="${index}"
-                    data-filter-scope="${scopeAttribute}"
-                    data-filter-type="${escapeHtml(filter.type)}"
-                    data-placeholder="${escapeHtml(placeholder)}"
-                    data-remove-title="${escapeHtml(removeTitle)}"
-                >
-                    ${options.map(option => `
-                        <option value="${escapeHtml(String(option.id))}" ${selectedIds.has(String(option.id)) ? 'selected' : ''}>
-                            ${escapeHtml(option.name)}
-                        </option>
-                    `).join('')}
-                </select>
-            `;
-        } else if (filter.type === 'is_visible' || filter.type === 'is_featured') {
-            inputHtml = `<select onchange="updateFilterValue(${index}, this.value === 'true', '${scopeAttribute}')" class="form-input">
-                <option value="true" ${String(filter.value) === 'true' ? 'selected' : ''}>${escapeHtml(appT('common.yes'))}</option>
-                <option value="false" ${String(filter.value) === 'false' ? 'selected' : ''}>${escapeHtml(appT('common.no'))}</option>
-            </select>`;
-        } else if (filter.type.includes('custom_field:') || filter.type === 'sku:in'){
-            inputHtml = `<input type="text" value="${escapeHtml(filter.value || '')}" onchange="updateFilterValue(${index}, this.value, '${scopeAttribute}')" class="form-input">`;
-        } else {
-            inputHtml = `<input type="number" value="${escapeHtml(filter.value || '')}" onchange="updateFilterValue(${index}, this.value, '${scopeAttribute}')" class="form-input">`;
-        }
-        
-        return `
-            <div class="filter-item promotion-filter-item">
-                <div class="promotion-filter-type-field">
-                    <label class="promotion-filter-item-label">${escapeHtml(appT('promotions.filters.type_label'))}</label>
-                    <select onchange="updateFilterType(${index}, this.value, '${scopeAttribute}')" class="form-input">
-                        ${filterTypes.map(t => `
-                            <option value="${escapeHtml(t.value)}" ${filter.type === t.value ? 'selected' : ''}>
-                                ${escapeHtml(t.label)}
-                            </option>
-                        `).join('')}
-                    </select>
-                </div>
-                <div class="promotion-filter-value-field">
-                    <label class="promotion-filter-item-label">${escapeHtml(appT('promotions.filters.value_label'))}</label>
-                    ${inputHtml}
-                </div>
-                <div class="promotion-filter-remove-field">
-                    <button type="button" onclick="removeFilter(${index}, '${scopeAttribute}')" class="promotion-filter-remove-button" title="${escapeHtml(appT('promotions.filters.remove'))}">
-                        ×
-                    </button>
-                </div>
-            </div>
-        `;
-    }).join('');
-    };
-
-    document.getElementById('filter-list').innerHTML = renderFilterItems(currentFilters, 'include');
-    document.getElementById('exclude-filter-list').innerHTML = renderFilterItems(currentExcludeFilters, 'exclude');
-    initializeTomSelectInstances();
-}
-
-function buildFiltersPayload() {
-    const filtersObj = {};
-    const costPriceBlockEnabled = document.getElementById('block-below-cost-price')?.checked === true;
-    currentFilters.forEach(filter => {
-        filtersObj[filter.type] = filter.value;
-    });
-
-    const excludeFiltersObj = {};
-    currentExcludeFilters.forEach(filter => {
-        excludeFiltersObj[filter.type] = filter.value;
-    });
-
-    if (Object.keys(excludeFiltersObj).length > 0) {
-        filtersObj.exclude = excludeFiltersObj;
-    }
-
-    if (costPriceBlockEnabled) {
-        filtersObj[BLOCK_BELOW_COST_PRICE_FILTER_KEY] = true;
-
-        const manualUnblockedItems = Array.from(manualUnblockedItemKeys).filter(key => /^[pv]_\d+$/.test(key));
-        if (manualUnblockedItems.length > 0) {
-            filtersObj[MANUAL_UNBLOCK_FILTER_KEY] = manualUnblockedItems;
-        }
-    }
-
-    return filtersObj;
-}
-
 document.getElementById('promotionForm').addEventListener('submit', function(e) {
+    if (hasFilterConfigurationError) {
+        e.preventDefault();
+        return;
+    }
+
     const filtersObj = buildFiltersPayload();
     document.getElementById('filters-json').value = JSON.stringify(filtersObj);
 });
 
-// Initialize
-renderFilters();
+initializeFilterEditor(initialFilterGroups, initialExcludeFilters);
 </script>
 
 <script>
@@ -1052,6 +847,7 @@ let previewTimeout;
 let previewProducts = [];
 let previewNextCursor = null;
 let previewLastFingerprint = '';
+let previewRequestId = 0;
 
 function schedulePreviewUpdate() {
     clearTimeout(previewTimeout);
@@ -1224,14 +1020,20 @@ function buildPreviewFingerprint(filtersObj) {
         filters: filtersObj,
         discount: document.getElementById('promo-discount').value || 0,
         startDate: document.getElementById('start-date')?.value || '',
+        changeType: getOmnibusChangeType(),
         search: document.getElementById('preview-search')?.value || ''
     });
 }
 
 async function updatePreview(loadMore = false) {
+    if (hasFilterConfigurationError) {
+        return;
+    }
+    clearTimeout(previewTimeout);
     const filtersObj = buildFiltersPayload();
     const fingerprint = buildPreviewFingerprint(filtersObj);
-    if (!loadMore && fingerprint !== previewLastFingerprint) {
+    if (fingerprint !== previewLastFingerprint) {
+        loadMore = false;
         previewProducts = [];
         previewNextCursor = null;
         previewLastFingerprint = fingerprint;
@@ -1240,6 +1042,9 @@ async function updatePreview(loadMore = false) {
         return;
     }
 
+    const requestId = ++previewRequestId;
+    const loadMoreButton = document.getElementById('preview-load-more');
+    loadMoreButton.disabled = true;
     const discount = document.getElementById('promo-discount').value || 0;
 
     try {
@@ -1262,35 +1067,39 @@ async function updatePreview(loadMore = false) {
         });
 
         const result = await response.json();
+        if (requestId !== previewRequestId || fingerprint !== buildPreviewFingerprint(buildFiltersPayload())) {
+            return;
+        }
 
         if (result.success) {
             const data = result.data;
+            document.getElementById('promotion-preview-scope-warning').hidden = !data.no_inclusion_filters;
             const products = data.products || [];
             previewProducts = loadMore ? previewProducts.concat(products) : products;
             previewNextCursor = data.next_cursor || null;
-            const loadMoreButton = document.getElementById('preview-load-more');
-            if (loadMoreButton) {
-                loadMoreButton.hidden = !data.has_more;
-                loadMoreButton.disabled = false;
-            }
+            loadMoreButton.hidden = !data.has_more;
             document.getElementById('preview-count').textContent = data.total_products;
             renderPreviewRows(previewProducts);
         } else {
             document.getElementById('preview-table-body').innerHTML = `<tr><td colspan="6" class="promotion-preview-empty promotion-preview-error">${escapeHtml(result.error || appT('common.unknown_error'))}</td></tr>`;
         }
     } catch (error) {
+        if (requestId !== previewRequestId) {
+            return;
+        }
         console.error(appT('promotions.preview.preview_error'), error);
         document.getElementById('preview-table-body').innerHTML = `<tr><td colspan="6" class="promotion-preview-empty promotion-preview-error">${escapeHtml(appT('promotions.preview.load_error'))}</td></tr>`;
+    } finally {
+        if (requestId === previewRequestId) {
+            loadMoreButton.disabled = false;
+        }
     }
 }
 
 document.getElementById('preview-search')?.addEventListener('input', applyPreviewSearch);
 document.getElementById('promo-discount')?.addEventListener('input', schedulePreviewUpdate);
 document.getElementById('block-below-cost-price')?.addEventListener('change', schedulePreviewUpdate);
-document.getElementById('preview-load-more')?.addEventListener('click', function() {
-    this.disabled = true;
-    updatePreview(true);
-});
+document.getElementById('preview-load-more')?.addEventListener('click', () => updatePreview(true));
 
-setTimeout(() => updatePreview(false), 500);
+previewTimeout = setTimeout(() => updatePreview(false), 500);
 </script>

@@ -338,6 +338,29 @@ class PromotionArchiveService {
         $parts = [];
 
         foreach ($filters as $key => $value) {
+            if ($key === 'include_groups') {
+                try {
+                    $groups = PromotionFilters::from($filters)->groups();
+                } catch (\InvalidArgumentException $e) {
+                    $parts[] = $e->getMessage();
+                    continue;
+                }
+                $groupParts = [];
+                foreach ($groups as $group) {
+                    $rules = [];
+                    foreach ($group['rules'] as $rule) {
+                        $type = $rule['type'];
+                        $rules[] = $this->filterLabel($type) . ': ' . $this->filterValueText($type, $rule['value'], $termNameMaps);
+                    }
+                    $operator = $group['operator'] === 'any' ? ' OR ' : ' AND ';
+                    $groupParts[] = '(' . implode($operator, $rules) . ')';
+                }
+                if ($groupParts !== []) {
+                    $parts[] = implode(' AND ', $groupParts);
+                }
+                continue;
+            }
+
             if ($key === '_manual_unblocked_items') {
                 $count = is_array($value) ? count($value) : 0;
                 if ($count > 0) {
@@ -439,6 +462,16 @@ class PromotionArchiveService {
 
     private function collectNamedFilterKeys(array $filters): array {
         $keys = [];
+
+        if (array_key_exists('include_groups', $filters)) {
+            try {
+                foreach (PromotionFilters::from($filters)->groups() as $group) {
+                    $keys += $this->collectNamedFilterKeys(array_column($group['rules'], 'value', 'type'));
+                }
+            } catch (\InvalidArgumentException $e) {
+                // The archive still shows the saved JSON and the validation error.
+            }
+        }
 
         foreach ($filters as $key => $value) {
             if ($key === 'exclude' && is_array($value)) {

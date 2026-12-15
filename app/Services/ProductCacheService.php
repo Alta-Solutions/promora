@@ -526,7 +526,10 @@ class ProductCacheService {
     }
 
     public function getFilterStats($filters = []): array {
-        $forceIndex = empty($filters) ? " FORCE INDEX (idx_store_filter_stats)" : "";
+        $filters = PromotionFilters::from($filters);
+        $forceIndex = $filters->groups() === [] && $filters->exclusions() === []
+            ? " FORCE INDEX (idx_store_filter_stats)"
+            : "";
         $sql = "SELECT COUNT(*) AS total_products,
                        COALESCE(SUM(pc.inventory_level), 0) AS total_inventory,
                        COALESCE(SUM(pc.price), 0) AS total_value,
@@ -1144,232 +1147,89 @@ class ProductCacheService {
         return (int)$result['total'];
     }
 
-    /**
-     * Pomoćna metoda za generisanje SQL WHERE uslova na osnovu filtera.
-     * * @param array $filters Niz filtera (ključ => vrijednost)
-     * @param array $params Referenca na niz parametara za PDO bindovanje
-     * @return string SQL string koji počinje sa AND (npr. " AND brand_id = ? ...")
-     */
-    private function buildFilterQuery($filters, &$params) {
-        if (!is_array($filters)) {
-            return "";
+    private function buildFilterQuery($filters, array &$params): string {
+        $filters = PromotionFilters::from($filters);
+        $sql = '';
+
+        foreach ($filters->groups() as $group) {
+            $predicates = [];
+            foreach ($group['rules'] as $rule) {
+                $predicates[] = $this->buildFilterPredicate($rule['type'], $rule['value'], $params);
+            }
+            $operator = $group['operator'] === 'any' ? ' OR ' : ' AND ';
+            $sql .= ' AND (' . implode($operator, $predicates) . ')';
         }
 
-        $excludeFilters = [];
-        if (isset($filters['exclude']) && is_array($filters['exclude'])) {
-            $excludeFilters = $filters['exclude'];
-            unset($filters['exclude']);
-        }
-
-        $sql = "";
-
-        foreach ($filters as $key => $value) {
-            if ($key === 'exclude') {
-                continue;
-            }
-
-            // Preskačemo prazne vrijednosti, ali dozvoljavamo nulu ('0' ili 0)
-            if (empty($value) && $value !== '0' && $value !== 0) {
-                continue;
-            }
-
-            // ---------------------------------------------------------
-            // 1. OBRADA DINAMIČKIH CUSTOM FIELDS FILTERA
-            // ---------------------------------------------------------
-            if (strpos($key, 'custom_field:') === 0) {
-                // Izdvajamo pravi naziv polja (npr. "Materijal" iz "custom_field:Materijal")
-                $fieldName = $this->normalizeEscapedUnicodeString(substr($key, 13));
-                
-                // Provjera da li je vrijednost niz (multiselect -> OR logika)
-                $fieldValues = is_array($value) ? $value : [$value];
-                $fieldValues = array_values(array_filter(array_map(function($item) {
-                    return $this->normalizeEscapedUnicodeString((string)$item);
-                }, $fieldValues), function($item) {
-                    return $item !== '';
-                }));
-
-                if (!empty($fieldValues)) {
-                    $placeholders = implode(',', array_fill(0, count($fieldValues), '?'));
-                    $sql .= " AND EXISTS (
-                        SELECT 1
-                        FROM product_custom_field_index pcfi
-                        WHERE pcfi.store_hash = ?
-                          AND pcfi.product_id = pc.product_id
-                          AND pcfi.field_name = ?
-                          AND pcfi.field_value IN ($placeholders)
-                    )";
-
-                    $params[] = $this->storeHash;
-                    $params[] = $fieldName;
-                    foreach ($fieldValues as $fieldValue) {
-                        $params[] = $fieldValue;
-                    }
-                }
-                
-                // Bitno: nastavljamo petlju da ne bi ušli u switch ispod
-                continue; 
-            }
-
-            // ---------------------------------------------------------
-            // 2. OBRADA STANDARDNIH FILTERA
-            // ---------------------------------------------------------
-            switch ($key) {
-                case 'categories:in':
-                    // Očekujemo niz ID-eva ili string odvojen zarezima
-                    $categoryIds = is_array($value) ? $value : explode(',', $value);
-                    $categoryIds = array_values(array_filter(array_map(static function ($catId): int {
-                        return (int)trim((string)$catId);
-                    }, $categoryIds), static fn(int $catId): bool => $catId > 0));
-
-                    if (empty($categoryIds)) {
-                        break;
-                    }
-
-                    if ($this->productCategoryIndexAvailable()) {
-                        $placeholders = implode(',', array_fill(0, count($categoryIds), '?'));
-                        $sql .= " AND EXISTS (
-                            SELECT 1
-                            FROM product_category_index pci
-                            WHERE pci.store_hash = ?
-                              AND pci.cache_row_id = pc.id
-                              AND pci.category_id IN ($placeholders)
-                        )";
-                        $params[] = $this->storeHash;
-                        foreach ($categoryIds as $catId) {
-                            $params[] = $catId;
-                        }
-                        break;
-                    }
-                    $categoryConditions = [];
-                    
-                    foreach ($categoryIds as $catId) {
-                        if (trim($catId) === '') continue;
-                        // Pretpostavka: kolona 'categories' je JSON niz ID-eva (npr. [12, 45, 99])
-                        $categoryConditions[] = "JSON_CONTAINS(categories, ?, '$')";
-                        $params[] = (int)$catId; // JSON integer match
-                    }
-                    
-                    if (!empty($categoryConditions)) {
-                        $sql .= " AND (" . implode(' OR ', $categoryConditions) . ")";
-                    }
-                    break;
-
-                case 'brand_id':
-                    $brandIds = is_array($value) ? $value : explode(',', (string)$value);
-                    $brandIds = array_values(array_filter(array_map(function($brandId) {
-                        return trim((string)$brandId);
-                    }, $brandIds), function($brandId) {
-                        return $brandId !== '';
-                    }));
-
-                    if (count($brandIds) === 1) {
-                        $sql .= " AND brand_id = ?";
-                        $params[] = (int)$brandIds[0];
-                    } elseif (!empty($brandIds)) {
-                        $placeholders = implode(',', array_fill(0, count($brandIds), '?'));
-                        $sql .= " AND brand_id IN ($placeholders)";
-
-                        foreach ($brandIds as $brandId) {
-                            $params[] = (int)$brandId;
-                        }
-                    }
-                    break;
-
-                case 'product_id':
-                    $sql .= " AND product_id = ?";
-                    $params[] = (int)$value;
-                    break;
-
-                case 'price:min':
-                    $sql .= " AND price >= ?";
-                    $params[] = $value;
-                    break;
-
-                case 'price:max':
-                    $sql .= " AND price <= ?";
-                    $params[] = $value;
-                    break;
-
-                case 'inventory_level:min':
-                    $sql .= " AND inventory_level >= ?";
-                    $params[] = $value;
-                    break;
-
-                case 'is_visible':
-                    $sql .= " AND is_visible = ?";
-                    $params[] = $value ? 1 : 0;
-                    break;
-
-                case 'is_featured':
-                    $sql .= " AND is_featured = ?";
-                    $params[] = $value ? 1 : 0;
-                    break;
-
-                case 'sku':
-                    // Može biti tačan match ili LIKE, zavisno od potrebe. 
-                    // Obično je SKU specifičan pa je tačan match brži.
-                    $sql .= " AND sku = ?";
-                    $params[] = $value;
-                    break;
-                
-                case 'sku:in':
-                // 1. Proveravamo da li je vrednost niz, ako nije, pretvaramo string u niz
-                $skuArray = is_array($value) ? $value : explode(',', $value);
-                
-                // 2. Čistimo prazna mesta i eventualne navodnike iz tvog inputa
-                $skuArray = array_map(function($item) {
-                    return trim($item, " '\""); // Uklanja razmake, jednostruke i dvostruke navodnike
-                }, $skuArray);
-                
-                // 3. Filtriramo prazne vrednosti (za slučaj da je neko poslao npr. "SKU1,,SKU2")
-                $skuArray = array_filter($skuArray);
-
-                if (!empty($skuArray)) {
-                    // 4. Pravimo tačan broj upitnika, npr: ?, ?, ?
-                    $placeholders = implode(',', array_fill(0, count($skuArray), '?'));
-                    $sql .= " AND sku IN ($placeholders)";
-                    
-                    // 5. Dodajemo svaku pojedinačnu vrednost u $params niz
-                    foreach ($skuArray as $sku) {
-                        $params[] = $sku;
-                    }
-                }
-                break;
-
-                case 'name:like':
-                    $sql .= " AND name LIKE ?";
-                    $params[] = '%' . $value . '%';
-                    break;
-            }
-        }
-
-        return $sql . $this->buildExcludeFilterQuery($excludeFilters, $params);
-    }
-
-    private function buildExcludeFilterQuery(array $excludeFilters, array &$params): string {
-        $sql = "";
-
-        foreach ($excludeFilters as $key => $value) {
-            if ($key === 'exclude' || (empty($value) && $value !== '0' && $value !== 0)) {
-                continue;
-            }
-
-            $subqueryParams = [$this->storeHash];
-            $subqueryWhere = $this->buildFilterQuery([$key => $value], $subqueryParams);
-
-            if (trim($subqueryWhere) === '') {
-                continue;
-            }
-
-            $sql .= " AND pc.id NOT IN (
-                SELECT pc.id
-                FROM products_cache pc
-                WHERE pc.store_hash = ?{$subqueryWhere}
-            )";
-            $params = array_merge($params, $subqueryParams);
+        foreach ($filters->exclusions() as $type => $value) {
+            $predicate = $this->buildFilterPredicate($type, $value, $params);
+            $sql .= " AND NOT COALESCE(($predicate), 0)";
         }
 
         return $sql;
+    }
+
+    private function buildFilterPredicate(string $type, $value, array &$params): string {
+        if (strncmp($type, 'custom_field:', 13) === 0) {
+            $placeholders = implode(',', array_fill(0, count($value), '?'));
+            array_push($params, $this->storeHash, substr($type, 13), ...$value);
+            return "EXISTS (
+                SELECT 1
+                FROM product_custom_field_index pcfi
+                WHERE pcfi.store_hash = ?
+                  AND pcfi.product_id = pc.product_id
+                  AND pcfi.field_name = ?
+                  AND pcfi.field_value IN ($placeholders)
+            )";
+        }
+
+        switch ($type) {
+            case 'categories:in':
+                if ($this->productCategoryIndexAvailable()) {
+                    $placeholders = implode(',', array_fill(0, count($value), '?'));
+                    array_push($params, $this->storeHash, ...$value);
+                    return "EXISTS (
+                        SELECT 1
+                        FROM product_category_index pci
+                        WHERE pci.store_hash = ?
+                          AND pci.cache_row_id = pc.id
+                          AND pci.category_id IN ($placeholders)
+                    )";
+                }
+                array_push($params, ...$value);
+                return '(' . implode(' OR ', array_fill(0, count($value), "JSON_CONTAINS(pc.categories, ?, '$')")) . ')';
+
+            case 'brand_id':
+            case 'sku:in':
+                $column = $type === 'brand_id' ? 'brand_id' : 'sku';
+                $placeholders = implode(',', array_fill(0, count($value), '?'));
+                array_push($params, ...$value);
+                return "pc.$column IN ($placeholders)";
+
+            case 'product_id':
+            case 'sku':
+            case 'is_visible':
+            case 'is_featured':
+                $params[] = is_bool($value) ? (int)$value : $value;
+                return "pc.$type = ?";
+
+            case 'price:min':
+                $params[] = $value;
+                return 'pc.price >= ?';
+
+            case 'price:max':
+                $params[] = $value;
+                return 'pc.price <= ?';
+
+            case 'inventory_level:min':
+                $params[] = $value;
+                return 'pc.inventory_level >= ?';
+
+            case 'name:like':
+                $params[] = '%' . $value . '%';
+                return 'pc.name LIKE ?';
+        }
+
+        throw new \LogicException('Missing SQL predicate for promotion filter ' . $type);
     }
 
     public function getCustomFieldFilterValues(string $fieldName, string $search = '', int $limit = 50): array {
