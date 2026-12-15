@@ -10,7 +10,7 @@ class ProductCacheService {
     private $verificationQueue;
     private $taxRatesByClass = null;
     private $taxRatesLoaded = false;
-    private $productCategoryIndexAvailable = null;
+    private ?ProductCategoryIndex $categoryIndex = null;
     private $productsCacheHasVariantSortId = null;
     
     // Konstanta za veličinu batch-a. MySQL obično odlično rukuje sa 1000-5000.
@@ -28,9 +28,8 @@ class ProductCacheService {
         }
         $this->ensureProductsCacheSchema();
         $this->ensureCustomFieldFilterIndexSchema();
-        $this->ensureProductCategoryIndexSchema();
         $this->ensureCustomFieldFilterIndexData();
-        $this->ensureProductCategoryIndexData();
+        $this->categoryIndex = new ProductCategoryIndex($this->db, $this->storeHash);
         $this->api = $api ?? new BigCommerceAPI();
     }
     
@@ -249,10 +248,17 @@ class ProductCacheService {
              custom_fields = VALUES(custom_fields),
              images = VALUES(images),
              cached_at = NOW()";
-            $this->db->query($sql, $chunk);
+            if ($this->categoryIndex && $this->categoryIndex->available()) {
+                $cacheIds = array_column(array_chunk($chunk, 29), 0);
+                $this->db->transaction(function () use ($sql, $chunk, $cacheIds): void {
+                    $this->db->query($sql, $chunk);
+                    $this->categoryIndex->refreshRows($cacheIds);
+                });
+            } else {
+                $this->db->query($sql, $chunk);
+            }
         }
         $this->syncCustomFieldFilterIndex($products);
-        $this->syncProductCategoryIndex($products);
 
         if ($storeConfig && $storeConfig['enable_omnibus'] && !empty($initialPricesToSeed)) {
             foreach (array_chunk($initialPricesToSeed, 250) as $chunk) {
@@ -344,6 +350,7 @@ class ProductCacheService {
                 }
                 if ($cache) {
                     $this->db->query("DELETE FROM products_cache WHERE $key AND type = 'variant'", $params);
+                    $this->categoryIndex?->deleteRow($cache['cache_id']);
                 }
                 if ($owners || $cache) {
                     $removed++;
@@ -602,7 +609,7 @@ class ProductCacheService {
             throw new \RuntimeException('Catalog refresh already running.');
         }
         try {
-            $categoryIndex = $this->productCategoryIndexAvailable();
+            $categoryIndex = $this->categoryIndex?->available();
             $this->db->beginTransaction();
             try {
                 $this->db->query('UPDATE bigcommerce_stores SET catalog_synced_until=NULL WHERE store_hash=?', [$this->storeHash]);
@@ -762,212 +769,6 @@ class ProductCacheService {
         if (!isset($indexMap['idx_type'])) {
             $this->db->query("ALTER TABLE products_cache ADD INDEX idx_type (type)");
         }
-    }
-
-    private function ensureProductCategoryIndexSchema(): void {
-        try {
-            $this->db->query(
-                "CREATE TABLE IF NOT EXISTS product_category_index (
-                    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-                    store_hash VARCHAR(255) NOT NULL,
-                    cache_row_id VARCHAR(255) NOT NULL,
-                    product_id INT UNSIGNED NOT NULL,
-                    category_id INT UNSIGNED NOT NULL,
-                    UNIQUE KEY uniq_store_cache_category (store_hash, cache_row_id, category_id),
-                    INDEX idx_store_category_cache (store_hash, category_id, cache_row_id),
-                    INDEX idx_store_product (store_hash, product_id)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
-            );
-            $this->productCategoryIndexAvailable = true;
-        } catch (\Throwable $e) {
-            $this->productCategoryIndexAvailable = false;
-        }
-    }
-
-    private function ensureProductCategoryIndexData(): void {
-        if (!$this->productCategoryIndexAvailable()) {
-            return;
-        }
-
-        $existingIndexRow = $this->db->fetchOne(
-            "SELECT id
-             FROM product_category_index
-             WHERE store_hash = ?
-             LIMIT 1",
-            [$this->storeHash]
-        );
-        if ($existingIndexRow) {
-            return;
-        }
-
-        $existingCacheRow = $this->db->fetchOne(
-            "SELECT id
-             FROM products_cache
-             WHERE store_hash = ?
-               AND categories IS NOT NULL
-             LIMIT 1",
-            [$this->storeHash]
-        );
-        if (!$existingCacheRow) {
-            return;
-        }
-
-        $lastId = '';
-        do {
-            $rows = $this->db->fetchAll(
-                "SELECT id, product_id, categories
-                 FROM products_cache
-                 WHERE store_hash = ?
-                   AND id > ?
-                   AND categories IS NOT NULL
-                 ORDER BY id ASC
-                 LIMIT " . self::CUSTOM_FIELD_INDEX_BACKFILL_BATCH_SIZE,
-                [$this->storeHash, $lastId]
-            );
-
-            if (empty($rows)) {
-                break;
-            }
-
-            $this->insertProductCategoryIndexRows($rows);
-            $lastId = (string)end($rows)['id'];
-        } while (count($rows) === self::CUSTOM_FIELD_INDEX_BACKFILL_BATCH_SIZE);
-    }
-
-    private function productCategoryIndexAvailable(): bool {
-        if ($this->productCategoryIndexAvailable !== null) {
-            return (bool)$this->productCategoryIndexAvailable;
-        }
-
-        try {
-            $row = $this->db->fetchOne("SHOW TABLES LIKE 'product_category_index'");
-            $this->productCategoryIndexAvailable = !empty($row);
-        } catch (\Throwable $e) {
-            $this->productCategoryIndexAvailable = false;
-        }
-
-        return (bool)$this->productCategoryIndexAvailable;
-    }
-
-    private function syncProductCategoryIndex(array $products): void {
-        if (empty($products) || !$this->productCategoryIndexAvailable()) {
-            return;
-        }
-
-        $cacheIds = [];
-        $rows = [];
-
-        foreach ($products as $product) {
-            $productId = (int)($product['id'] ?? 0);
-            if ($productId <= 0) {
-                continue;
-            }
-
-            $categoryIds = $this->normalizeCategoryIds($product['categories'] ?? []);
-            $parentCacheId = $this->generateCompositeId($productId, null);
-            $cacheIds[$parentCacheId] = $parentCacheId;
-            foreach ($categoryIds as $categoryId) {
-                $rows[] = [$parentCacheId, $productId, $categoryId];
-            }
-
-            $variants = $product['variants'] ?? [];
-            $isSimpleProduct = is_array($variants)
-                && count($variants) === 1
-                && empty($variants[0]['option_values']);
-            if (!is_array($variants) || $isSimpleProduct) {
-                continue;
-            }
-
-            foreach ($variants as $variant) {
-                $variantId = (int)($variant['id'] ?? 0);
-                if ($variantId <= 0) {
-                    continue;
-                }
-
-                $cacheId = $this->generateCompositeId($productId, $variantId);
-                $cacheIds[$cacheId] = $cacheId;
-                foreach ($categoryIds as $categoryId) {
-                    $rows[] = [$cacheId, $productId, $categoryId];
-                }
-            }
-        }
-
-        foreach (array_chunk($cacheIds,500) as $deleteIds) {
-            $placeholders = implode(',', array_fill(0, count($deleteIds), '?'));
-            $this->db->query(
-                "DELETE FROM product_category_index
-                 WHERE store_hash = ? AND cache_row_id IN ($placeholders)",
-                array_merge([$this->storeHash], $deleteIds)
-            );
-        }
-
-        if (empty($rows)) {
-            return;
-        }
-
-        $this->insertProductCategoryIndexRows(array_map(static function (array $row): array {
-            return [
-                'id' => $row[0],
-                'product_id' => $row[1],
-                'categories' => [$row[2]],
-            ];
-        }, $rows));
-    }
-
-    private function insertProductCategoryIndexRows(array $sourceRows): void {
-        $placeholders = [];
-        $params = [];
-        foreach ($sourceRows as $sourceRow) {
-            $cacheId = (string)($sourceRow['id'] ?? '');
-            $productId = (int)($sourceRow['product_id'] ?? 0);
-            if ($cacheId === '' || $productId <= 0) {
-                continue;
-            }
-
-            foreach ($this->normalizeCategoryIds($sourceRow['categories'] ?? []) as $categoryId) {
-                $placeholders[] = '(?, ?, ?, ?)';
-                $params[] = $this->storeHash;
-                $params[] = $cacheId;
-                $params[] = $productId;
-                $params[] = $categoryId;
-            }
-        }
-
-        if (empty($placeholders)) {
-            return;
-        }
-
-        $this->db->query(
-            "INSERT INTO product_category_index (store_hash, cache_row_id, product_id, category_id)
-             VALUES " . implode(', ', $placeholders) . "
-             ON DUPLICATE KEY UPDATE product_id = VALUES(product_id)",
-            $params
-        );
-    }
-
-    private function normalizeCategoryIds($categories): array {
-        if (is_string($categories)) {
-            $decoded = json_decode($categories, true);
-            $categories = is_array($decoded) ? $decoded : [];
-        }
-
-        if (!is_array($categories)) {
-            return [];
-        }
-
-        $ids = [];
-        foreach ($categories as $categoryId) {
-            if (!is_numeric($categoryId)) {
-                continue;
-            }
-
-            $categoryId = (int)$categoryId;
-            if ($categoryId > 0) {
-                $ids[$categoryId] = $categoryId;
-            }
-        }
-
-        return array_values($ids);
     }
 
     private function buildSearchFilter(string $search, array &$params): string {
@@ -1184,19 +985,8 @@ class ProductCacheService {
 
         switch ($type) {
             case 'categories:in':
-                if ($this->productCategoryIndexAvailable()) {
-                    $placeholders = implode(',', array_fill(0, count($value), '?'));
-                    array_push($params, $this->storeHash, ...$value);
-                    return "EXISTS (
-                        SELECT 1
-                        FROM product_category_index pci
-                        WHERE pci.store_hash = ?
-                          AND pci.cache_row_id = pc.id
-                          AND pci.category_id IN ($placeholders)
-                    )";
-                }
-                array_push($params, ...$value);
-                return '(' . implode(' OR ', array_fill(0, count($value), "JSON_CONTAINS(pc.categories, ?, '$')")) . ')';
+                $index = $this->categoryIndex ?? new ProductCategoryIndex($this->db, $this->storeHash);
+                return substr($index->predicate($value, $params), strlen(' AND '));
 
             case 'brand_id':
             case 'sku:in':

@@ -95,3 +95,5 @@ rules change. Run those cases with the same MariaDB fixture.
 vendor\bin\phpunit.bat app\Services\OperationsMariaDbTest.php --filter 'GroupedFilters|LegacyConversion'
 node --check public/js/promotion-filter-editor.js
 ```
+
+Za regresije asinhronog pregleda promocija pokrenuti `node --test tests/promotion-preview.test.cjs`.

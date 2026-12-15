@@ -167,6 +167,7 @@ do {
 
     \App\Support\OperationalLog::begin('job-' . $job['id']);
     $promotionService = null;
+    $queriesBefore = $db->getQueryCount();
     $jobStartTime = microtime(true);
     $processedCount = 0;
     $successCount = 0;
@@ -191,9 +192,26 @@ do {
         \App\Services\BigCommerceAPI::setLeaseHeartbeat(fn() => $queue->renew($job));
         $promotionService = new PromotionService();
         $batchSize = 50;
+        $priceBatchSize = 10;
+        $priorMetrics = $state['worker_metrics'] ?? [];
+        $pricePageCount = (int)($priorMetrics['price_pages'] ?? 0);
+        $pricePageMs = (int)($priorMetrics['price_pages_ms'] ?? 0);
+        $zeroPriceSkipped = (int)($state['zero_price_skipped'] ?? 0);
+        $measurePricePage = function (callable $page) use (&$pricePageCount, &$pricePageMs): array {
+            $started = hrtime(true);
+            $results = $page();
+            $pricePageCount++;
+            $pricePageMs += (int)round((hrtime(true) - $started) / 1e6);
+            return $results;
+        };
+        $metrics = fn() => [
+            'sql_queries' => (int)($priorMetrics['sql_queries'] ?? 0) + $db->getQueryCount() - $queriesBefore,
+            'promotion_lock_wait_ms' => (int)($priorMetrics['promotion_lock_wait_ms'] ?? 0) + $promotionService->rulesLockWaitMs(),
+        ];
         $save = function (bool $more, bool $yield = false) use ($queue, $job, &$state, &$jobCompleted,
             &$processedCount, &$successCount, &$errorCount, &$skippedCount, &$omnibusProductIds,
-            $db, $scriptStartTime, $maxExecutionTime, &$diagnostics, $priorDuration, $jobStartTime): bool {
+            $db, $scriptStartTime, $maxExecutionTime, &$diagnostics, $priorDuration, $jobStartTime,
+            $metrics, &$pricePageCount, &$pricePageMs, &$zeroPriceSkipped): bool {
             queueTargetedOmnibusSyncIfNeeded($db, $job, $omnibusProductIds);
             $omnibusProductIds = [];
             $defer = $more && ($yield || time() - $scriptStartTime >= $maxExecutionTime);
@@ -205,6 +223,8 @@ do {
             $state['success'] = $successCount;
             $state['errors'] = $errorCount;
             $state['skipped'] = $skippedCount;
+            $state['zero_price_skipped'] = $zeroPriceSkipped;
+            $state['worker_metrics'] = $metrics() + ['price_pages' => $pricePageCount, 'price_pages_ms' => $pricePageMs];
             $queue->checkpoint($job, $state, $defer ? 'pending' : 'processing');
             $jobCompleted = !$defer;
             return !$defer;
@@ -230,7 +250,7 @@ do {
                 throw new \RuntimeException('Variant verification requires one product ID');
             }
             $cache = new \App\Services\ProductCacheService($db);
-            $removed = $cache->verifyProductVariants($ids[0]);
+            $removed = $promotionService->withProductPromotionRules($ids[0], fn() => $cache->verifyProductVariants($ids[0]));
             $successCount = $processedCount = 1;
             logMsg("Verified product {$ids[0]}; removed {$removed} stale variant(s).");
         } elseif ($job['job_type'] === 'cleanup_promotion_field') {
@@ -259,6 +279,8 @@ do {
 
                 try {
                     $webhookResult = $webhookService->processQueuedWebhookEvent($eventId, $job['store_hash']);
+                } catch (\App\Services\PromotionRulesBusy $busy) {
+                    throw $busy;
                 } catch (\Throwable $failure) {
                     $processedCount++;
                     $errorCount++;
@@ -289,7 +311,9 @@ do {
         } elseif (in_array($job['job_type'], ['cleanup','cleanup_single'], true)) {
             $afterId = (int)($state['after_id'] ?? 0);
             do {
-                $results = $promotionService->cleanupOwnersPage($job['job_type'] === 'cleanup' ? null : (int)$job['promotion_id'], $batchSize, $afterId);
+                $results = $measurePricePage(fn() => $promotionService->cleanupOwnersPage(
+                    $job['job_type'] === 'cleanup' ? null : (int)$job['promotion_id'], $priceBatchSize, $afterId
+                ));
 
                 $successCount += $results['processed'];
                 $errorCount += $results['errors'];
@@ -306,19 +330,14 @@ do {
                 $afterId = $results['next_id'];
                 $processedCount += $results['visited'];
                 $state['after_id'] = $afterId;
-                if (!$save($results['visited'] === $batchSize)) {
+                if (!$save($results['visited'] === $priceBatchSize)) {
                     break;
                 }
-            } while ($results['visited'] === $batchSize);
+            } while ($results['visited'] === $priceBatchSize);
 
             if (!$jobCompleted) {
                 continue;
             }
-            $db->query(
-                "UPDATE promotions SET status = 'expired' WHERE store_hash = ? AND id = ? AND status = 'active' AND end_date < NOW()",
-                [$job['store_hash'], $job['promotion_id']]
-            );
-            $promotionService->markPromotionArchiveCleanupCompleted((int)$job['promotion_id']);
         } elseif ($job['job_type'] === 'omnibus_sync_products') {
             $productIds = $queue->extractProductIdsFromPayload($job['payload'] ?? null);
             logMsg("Processing Targeted Omnibus Sync Job for store {$job['store_hash']}... Products: " . count($productIds));
@@ -399,7 +418,8 @@ do {
         } elseif (in_array($job['job_type'], ['single_sync','sync_promotion'], true)) {
             $cursor = $state['cursor'] ?? null;
             do {
-                $results = $promotionService->syncSinglePromotionBatch($job['promotion_id'], $batchSize, 0, $cursor);
+                $results = $measurePricePage(fn() => $promotionService->syncSinglePromotionBatch($job['promotion_id'], $priceBatchSize, 0, $cursor));
+                $zeroPriceSkipped += $results['zero_price_skipped'] ?? 0;
                 $cursor = $results['next_cursor'];
                 $skippedCount += $results['skipped'];
                 $cleanedCount = $results['cleaned'] ?? 0;
@@ -417,10 +437,10 @@ do {
 
                 $processedCount += $results['visited'];
                 $state['cursor'] = $cursor;
-                if (!$save($results['visited'] === $batchSize)) {
+                if (!$save($results['visited'] === $priceBatchSize)) {
                     break;
                 }
-            } while ($results['visited'] === $batchSize);
+            } while ($results['visited'] === $priceBatchSize);
         } else {
             throw new \RuntimeException('Unknown job type');
         }
@@ -438,6 +458,11 @@ do {
         if (in_array($job['job_type'], ['sync_promotion', 'single_sync', 'cleanup', 'cleanup_single'], true)) {
             $message .= "\nPrice updates: {$successCount} successful, {$skippedCount} skipped by rules, {$errorCount} failed.";
         }
+        if ($zeroPriceSkipped) {
+            $message .= "\nSkipped {$zeroPriceSkipped} item(s) because the rounded price was zero.";
+        }
+        $state['worker_metrics'] = $metrics() + ['price_pages' => $pricePageCount, 'price_pages_ms' => $pricePageMs];
+        $message .= "\nWorker metrics " . json_encode($state['worker_metrics']);
         $apiSummary = \App\Support\OperationalLog::takeSummary($state['api'] ?? []);
         if ($apiSummary) {
             $message .= "\nBC API " . json_encode($apiSummary, JSON_UNESCAPED_SLASHES);
@@ -459,6 +484,8 @@ do {
             throw $e;
         }
         logMsg("Job #{$job['id']} completed. Processed {$processedCount}, errors {$errorCount}.");
+    } catch (\App\Services\PromotionRulesBusy $busy) {
+        $queue->deferForPromotionRules($job);
     } catch (\Throwable $e) {
         \App\Support\OperationalLog::write('error', ['operation' => 'worker', 'store_hash' => $job['store_hash'], 'exception' => get_class($e)]);
         logMsg("ERROR in Job #{$job['id']}: " . $e->getMessage());

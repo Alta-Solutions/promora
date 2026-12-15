@@ -39,3 +39,16 @@ The default mode is dry-run. Add `--apply` only when local archive rows should b
 written.
 
 The [rollout and maintenance guide](operations-rollout.md) covers operational logs, retention, canary workers and measurement.
+
+## Release safety benchmark
+
+A local MariaDB run with 120 products and a BigCommerce API double compared the feature baseline (50 items per price page) with the release fixes (10 items per page). These timings are a local sample.
+
+| Operation | SQL before | SQL after | Price writes before / after |
+| --- | ---: | ---: | ---: |
+| First sync | 2,436 | 2,576 | 120 / 120 |
+| Repeat without changes | 865 | 1,014 | 0 / 0 |
+| Sync after a discount edit | 1,957 | 2,142 | 120 / 120 |
+| Preview, second page | 2 | 1 | 0 / 0 |
+
+Smaller price pages release the store lock more often and add database reads. Use the worker metrics to compare wait time, SQL statements per item and time spent in price pages on the canary store. Batch reads for ownership and conflict checks if those queries dominate.

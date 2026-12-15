@@ -206,6 +206,10 @@ class MigrationRunner {
                     actor VARCHAR(255) NOT NULL, decided_at DATETIME NOT NULL, PRIMARY KEY(store_hash,conflict_id,revision)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
             },
+            '202611230006_category_index_readiness' => function (): void {
+                $this->addColumn('products_cache', 'category_index_ready', 'TINYINT(1) NOT NULL DEFAULT 0');
+                $this->addIndex('products_cache', 'idx_category_backfill', ['store_hash', 'category_index_ready', 'id']);
+            },
         ];
     }
 

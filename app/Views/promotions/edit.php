@@ -225,6 +225,7 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
                 <p id="promotion-preview-scope-warning" class="promotion-filter-scope-warning" role="status" hidden>
                     <?= trans_e('promotions.filters.full_catalog_warning') ?>
                 </p>
+                <p id="preview-error" class="promotion-preview-error" role="status" hidden></p>
 
                 <div class="promotion-preview-table-wrap">
                     <table class="table promotion-preview-table">
@@ -841,17 +842,18 @@ document.getElementById('promotionForm').addEventListener('submit', function(e) 
 initializeFilterEditor(initialFilterGroups, initialExcludeFilters);
 </script>
 
+<script src="public/js/promotion-preview.js?v=<?= filemtime(ROOT_PATH . 'public/js/promotion-preview.js') ?>"></script>
 <script>
-// Auto-update preview when filters change
-let previewTimeout;
-let previewProducts = [];
-let previewNextCursor = null;
-let previewLastFingerprint = '';
-let previewRequestId = 0;
-
 function schedulePreviewUpdate() {
-    clearTimeout(previewTimeout);
-    previewTimeout = setTimeout(() => updatePreview(false), 1000); // Update after 1s of inactivity
+    if (!hasFilterConfigurationError) {
+        promotionPreview.schedule(1000);
+    }
+}
+
+function updatePreview() {
+    if (!hasFilterConfigurationError) {
+        return promotionPreview.refresh();
+    }
 }
 
 function formatPreviewMoney(value) {
@@ -903,23 +905,14 @@ function bindPreviewOverrideButtons(tbody) {
     });
 }
 
-function pruneManualUnblocks(products) {
-}
-
 function renderPreviewRows(products) {
     const tbody = document.getElementById('preview-table-body');
-    const searchInput = document.getElementById('preview-search');
-    const searchTerm = (searchInput?.value || '').trim().toLowerCase();
 
     if (!tbody) {
         return;
     }
 
-    const visibleProducts = searchTerm
-        ? products.filter(product => `${product.name || ''} ${product.sku || ''}`.toLowerCase().includes(searchTerm))
-        : products;
-
-    if (visibleProducts.length === 0) {
+    if (products.length === 0) {
         tbody.innerHTML = `<tr><td colspan="8" class="promotion-preview-empty">${escapeHtml(appT('promotions.preview.empty_filtered'))}</td></tr>`;
         return;
     }
@@ -989,7 +982,7 @@ function renderPreviewRows(products) {
         return `<span class="promotion-preview-omnibus-badge promotion-preview-omnibus-${escapeHtml(status)}">${escapeHtml(appT(labelKey))}</span>${warning}${action}`;
     };
 
-    tbody.innerHTML = visibleProducts.map(product => `
+    tbody.innerHTML = products.map(product => `
         <tr class="${product.will_apply ? '' : 'promotion-preview-row-invalid'}">
             <td>
                 <div class="promotion-preview-name">${escapeHtml(product.name || '')}</div>
@@ -1102,4 +1095,34 @@ document.getElementById('block-below-cost-price')?.addEventListener('change', sc
 document.getElementById('preview-load-more')?.addEventListener('click', () => updatePreview(true));
 
 previewTimeout = setTimeout(() => updatePreview(false), 500);
+const promotionPreview = createPromotionPreview({
+    readInputs: () => ({
+        _csrf_token: csrfToken,
+        filters: JSON.stringify(buildFiltersPayload()),
+        discount_percent: document.getElementById('promo-discount').value || 0,
+        start_date: document.getElementById('start-date')?.value || '',
+        search: document.getElementById('preview-search')?.value || '',
+        promotion_id: <?= json_encode((int)$promotion['id']) ?>,
+        omnibus_change_type: getOmnibusChangeType(),
+    }),
+    renderRows: renderPreviewRows,
+    onResult: data => {
+        document.getElementById('promotion-preview-scope-warning').hidden = !data.no_inclusion_filters;
+    },
+    count: document.getElementById('preview-count'),
+    more: document.getElementById('preview-load-more'),
+    error: document.getElementById('preview-error'),
+    loadError: appT('promotions.preview.load_error'),
+});
+
+document.getElementById('preview-search')?.addEventListener('input', () => { if (!hasFilterConfigurationError) promotionPreview.schedule(300); });
+document.getElementById('promo-discount')?.addEventListener('input', schedulePreviewUpdate);
+document.getElementById('block-below-cost-price')?.addEventListener('change', schedulePreviewUpdate);
+const previewStartDate = document.querySelector('.js-promotion-datetime-picker[data-target="start-date"]');
+previewStartDate?.addEventListener('input', schedulePreviewUpdate);
+previewStartDate?.addEventListener('change', schedulePreviewUpdate);
+document.getElementById('preview-load-more')?.addEventListener('click', () => promotionPreview.loadMore());
+if (!hasFilterConfigurationError) {
+    promotionPreview.schedule(500);
+}
 </script>

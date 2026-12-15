@@ -53,7 +53,27 @@ class PromotionService {
         return $this->ownership ? $this->ownership->locked([['product_id' => $id]], $work) : $work();
     }
 
+    public function withPromotionRules(callable $work) {
+        return $this->ownership ? $this->ownership->withPromotionRules($work) : $work();
+    }
+
+    public function rulesLockWaitMs(): int {
+        return $this->ownership?->rulesLockWaitMs() ?? 0;
+    }
+
+    public function withProductPromotionRules(int $productId, callable $work) {
+        return $this->withPromotionRules(fn() => $this->withProductLock($productId, $work));
+    }
+
+    private function savePromotionAndQueue(callable $work) {
+        return $this->withPromotionRules(fn() => $this->db->transaction($work));
+    }
+
     public function decidePriceConflict(int $id, int $revision, string $decision, string $actor): bool {
+        return $this->withPromotionRules(fn() => $this->decidePriceConflictUnderRulesLock($id, $revision, $decision, $actor));
+    }
+
+    private function decidePriceConflictUnderRulesLock(int $id, int $revision, string $decision, string $actor): bool {
         if (!in_array($decision, ['apply','keep'], true) || $actor === '') {
             throw new \InvalidArgumentException('A decision and operator identity are required.');
         }
@@ -143,20 +163,26 @@ class PromotionService {
         ?int $correctionId = null,
         string $reason = 'voided_error'
     ): array {
-        $item = $this->fetchPromotionProductForCorrection($productId, $variantId, $promotionId);
-        if (!$item) {
-            throw new \InvalidArgumentException('Active promotion product row was not found.');
-        }
+        return $this->withProductPromotionRules($productId, function () use ($productId, $variantId, $promotionId, $correctionId, $reason) {
+            $item = $this->fetchPromotionProductForCorrection($productId, $variantId, $promotionId);
+            if (!$item) {
+                throw new \InvalidArgumentException('Active promotion product row was not found.');
+            }
 
-        $replacement = $this->findReplacementPromotionCandidate($item, $promotionId);
+            $replacement = $this->findReplacementPromotionCandidate($item, $promotionId);
 
-        return $this->correctOwnedItem($item, $replacement, $correctionId, $reason);
+            return $this->correctOwnedItem($item, $replacement, $correctionId, $reason);
+        });
     }
     
     /**
      * Kreira novu promociju i zakazuje sync samo ako promocija pocinje odmah.
      */
     public function createPromotion(array $data) {
+        return $this->savePromotionAndQueue(fn() => $this->createPromotionUnderRulesLock($data));
+    }
+
+    private function createPromotionUnderRulesLock(array $data) {
         $data['discount_percent'] = $this->validateDiscountPercent($data['discount_percent'] ?? null);
         $status = $this->determinePromotionStatus($data['start_date'] ?? null, $data['end_date'] ?? null);
 
@@ -184,13 +210,17 @@ class PromotionService {
         $promotionId = $this->db->lastInsertId();
         
         if ($status === 'active') {
-            $this->queueActivationJobsForPromotion($promotionId, $data['filters'] ?? []);
+            $this->queueActivationJobsForPromotion($promotionId);
         }
         
         return $promotionId;
     }
 
     public function updatePromotion($promotionId, array $data, array $context = []) {
+        return $this->savePromotionAndQueue(fn() => $this->updatePromotionUnderRulesLock($promotionId, $data, $context));
+    }
+
+    private function updatePromotionUnderRulesLock($promotionId, array $data, array $context = []) {
         $existingPromotion = $this->promotionModel->findById($promotionId);
         if (!$existingPromotion) {
             throw new \InvalidArgumentException("Promotion not found.");
@@ -217,10 +247,10 @@ class PromotionService {
 
         $result = $correctionRevision === null
             ? $this->promotionModel->update($promotionId, $data)
-            : $this->savePromotionUpdateWithCorrectionRevision($promotionId, $data, $correctionRevision);
+            : $this->savePromotionUpdateWithCorrectionRevision($promotionId, $data, $correctionRevision, true);
 
         if ($status === 'active' && $syncRelevantChanges) {
-            $this->queueActivationJobsForPromotion($promotionId, $data['filters'] ?? $existingPromotion['filters'] ?? []);
+            $this->queueActivationJobsForPromotion($promotionId);
         } else {
             $appliedProducts = $this->countPromotionProducts($promotionId);
             if ($this->shouldQueueCleanupAfterPromotionUpdate($status, $appliedProducts)) {
@@ -234,6 +264,10 @@ class PromotionService {
     }
 
     public function deletePromotion($promotionId) {
+        return $this->savePromotionAndQueue(fn() => $this->deletePromotionUnderRulesLock($promotionId));
+    }
+
+    private function deletePromotionUnderRulesLock($promotionId) {
         $promotion = $this->promotionModel->findById($promotionId);
         if (!$promotion) {
             return false;
@@ -275,17 +309,9 @@ class PromotionService {
         return ['created' => true, 'job_id' => (int)$jobId, 'total' => $totalItems];
     }
 
-    private function queueActivationJobsForPromotion($promotionId, $filters): void {
-        $queue = new QueueService($this->storeHash);
-
-        $this->queueJobForPromotion($queue, $promotionId, $filters);
-    }
-
-    private function queueJobForPromotion(QueueService $queue, $promotionId, $filters): void {
-        $totalItems = $this->cacheService->countProductsByFilters($filters);
-
-        // Kreiramo posao odmah
-        $queue->createJobIfNotOpen('sync_promotion', $promotionId, $totalItems > 0 ? $totalItems : 1);
+    private function queueActivationJobsForPromotion($promotionId): void {
+        $queue = new QueueService($this->storeHash, $this->db);
+        $queue->queueFreshPromotionSync((int)$promotionId);
     }
 
     private function queueOmnibusSyncJobIfEnabled(QueueService $queue): void {
@@ -382,6 +408,10 @@ class PromotionService {
      * za svaku aktivnu promociju pojedinačno.
      */
     public function queueAllPromotions() {
+        return $this->withPromotionRules(fn() => $this->queueAllPromotionsUnderRulesLock());
+    }
+
+    private function queueAllPromotionsUnderRulesLock() {
         // 1. Održavanje: Ažuriraj statuse i obriši istekle
         $queue = new QueueService($this->storeHash);
         $this->promotionModel->updateStatuses();
@@ -462,7 +492,7 @@ class PromotionService {
      */
     public function syncAllPromotions() {
         $startTime = microtime(true);
-        $this->promotionModel->updateStatuses();
+        $this->withPromotionRules(fn() => $this->promotionModel->updateStatuses());
         $promotions = $this->promotionModel->findActive();
         $totals = ['promotions' => count($promotions), 'products' => 0, 'success' => 0, 'errors' => 0, 'cleaned' => 0];
         foreach ($promotions as $promotion) {
@@ -546,10 +576,13 @@ class PromotionService {
         $pageInvalidProducts = count(array_filter($preview, fn($row) => empty($row['will_apply'])));
         $pageSavings = array_sum(array_column($preview, 'savings'));
 
+        $includeTotal = $cursorPayload === null || ($context['include_total'] ?? true);
         return [
-            'total_products' => method_exists($this->cacheService, 'countProductsByFilters')
-                ? $this->cacheService->countProductsByFilters($filters, ['search' => $search])
-                : count($preview),
+            'total_products' => $includeTotal
+                ? (method_exists($this->cacheService, 'countProductsByFilters')
+                    ? $this->cacheService->countProductsByFilters($filters, ['search' => $search])
+                    : count($preview))
+                : null,
             'total_invalid_products' => $pageInvalidProducts,
             'total_savings' => $pageSavings,
             'next_cursor' => $hasMore ? $this->encodePreviewCursor(end($items), $filters, $search) : null,
@@ -646,6 +679,10 @@ class PromotionService {
     }
 
     public function cleanupOwnersPage(?int $promotionId, int $limit, int $after): array {
+        return $this->withPromotionRules(fn() => $this->cleanupOwnersPageUnderRulesLock($promotionId, $limit, $after));
+    }
+
+    private function cleanupOwnersPageUnderRulesLock(?int $promotionId, int $limit, int $after): array {
         $where = 'pp.store_hash=? AND pp.id>?';
         $params = [$this->storeHash,$after];
         if ($promotionId !== null) {
@@ -655,7 +692,7 @@ class PromotionService {
         $items = $this->fetchPromotionProductsWithCachePrice($where,$params,'ORDER BY pp.id LIMIT ' . (int)$limit);
         $visited = count($items);
         $next = $items ? (int)end($items)['id'] : null;
-        $work = function () use ($items,$visited,$next) {
+        $work = function () use ($items, $visited, $next, $promotionId, $limit) {
             $ids = array_column($items,'id');
             if ($ids && $this->ownership) {
                 $marks = implode(',',array_fill(0,count($ids),'?'));
@@ -676,6 +713,11 @@ class PromotionService {
             $restore = $this->cleanupPromotionProductItems($changes['restore'], 'promotion_cleanup');
             foreach ($expired as $id) {
                 $this->markPromotionArchiveCleanupCompleted($id);
+            }
+            if ($promotionId !== null && $promotionId > 0 && $visited < $limit) {
+                $this->db->query("UPDATE promotions SET status='expired'
+                    WHERE store_hash=? AND id=? AND status='active' AND end_date<NOW()", [$this->storeHash, $promotionId]);
+                $this->markPromotionArchiveCleanupCompleted($promotionId);
             }
             return ['processed' => $apply['processed'] + $restore['processed'], 'errors' => $apply['errors'] + $restore['errors'],
                 'diagnostics' => array_merge($apply['diagnostics'] ?? [],$restore['diagnostics'] ?? []),
@@ -930,6 +972,10 @@ class PromotionService {
     }
 
     public function syncSinglePromotionBatch($promotionId, $limit = 50, $offset = 0, ?array $cursor = null) {
+        return $this->withPromotionRules(fn() => $this->syncSinglePromotionBatchUnderRulesLock($promotionId, $limit, $offset, $cursor));
+    }
+
+    private function syncSinglePromotionBatchUnderRulesLock($promotionId, $limit = 50, $offset = 0, ?array $cursor = null) {
         $promotion = $this->promotionModel->findById($promotionId);
         if (!$promotion) throw new \Exception("Promocija nije pronađena.");
 
@@ -949,7 +995,8 @@ class PromotionService {
         $reconciledCount = $reconciliationResult['changed'] ?? 0;
         
         // 1. Dohvati proizvode i varijante
-        $items = $this->cacheService->getProductsByFilters($filters, $limit, $offset, ['cursor' => $cursor]);
+        $reconciledVisited = $reconciliationResult['visited'] ?? 0;
+        $items = $this->cacheService->getProductsByFilters($filters, $limit - $reconciledVisited, $offset, ['cursor' => $cursor]);
         $lastItem = end($items);
         $nextCursor = $lastItem ? [
             'product_id' => (int)$lastItem['product_id'],
@@ -957,6 +1004,33 @@ class PromotionService {
             'id' => (string)$lastItem['id'],
         ] : null;
 
+        $work = fn() => $this->applyPromotionPage($promotion, $activePromotions, $items);
+        $applyResults = $this->ownership ? $this->ownership->locked($items, $work) : $work();
+
+        return [
+            'processed' => $applyResults['processed'],
+            'errors' => $applyResults['errors'] + ($reconciliationResult['errors'] ?? 0),
+            'skipped' => $applyResults['skipped'] ?? 0,
+            'zero_price_skipped' => $applyResults['zero_price_skipped'] ?? 0,
+            'visited' => $reconciledVisited + count($items),
+            'next_cursor' => $nextCursor,
+            'diagnostics' => array_merge($applyResults['diagnostics'] ?? [], $reconciliationResult['diagnostics'] ?? []),
+            'cleaned' => $reconciledCount,
+            'omnibus_product_ids' => $this->mergeProductIdLists(
+                $applyResults['omnibus_product_ids'] ?? [],
+                $reconciliationResult['omnibus_product_ids'] ?? []
+            ),
+        ];
+    }
+
+    private function applyPromotionPage(array $promotion, array $activePromotions, array $items): array {
+        $visited = count($items);
+        if ($items && $this->ownership) {
+            $cacheIds = array_column($items, 'id');
+            $marks = implode(',', array_fill(0, count($cacheIds), '?'));
+            $items = $this->db->fetchAll("SELECT * FROM products_cache
+                WHERE store_hash=? AND id IN ($marks) ORDER BY product_id, variant_id, id", [$this->storeHash, ...$cacheIds]);
+        }
         $this->termsOwners = null;
         if ($items && $this->ownership) {
             $ids = array_values(array_unique(array_column($items,'product_id')));
@@ -975,56 +1049,28 @@ class PromotionService {
             $this->prefetchPromotionProductExclusions($activePromotions, $items);
         }
         $productPromotions = [];
+        $zeroPriceSkipped = 0;
 
-        // 2. Priprema podataka (samo logika, bez API poziva)
         foreach ($items as $item) {
-            // Provera da li postoji bolja promocija od ove trenutne
-            $bestPromo = $this->calculateBestPromotionCandidate($item, $activePromotions);
-            
-            // Ako je ova promocija ($promotion) ta koja je najbolja (ili jednako dobra), primeni je
-            if ($bestPromo && $bestPromo['promotion_id'] == $promotion['id']) {
-                $originalPrice = (float)$item['price'];
-                if ($originalPrice <= 0) {
-                    continue;
-                } // Skip items without a price
-
-                $discount = (float)$promotion['discount_percent'];
-                $promoPrice = round($originalPrice * (1 - $discount / 100), 2);
-
-                // Koristimo kompozitni ključ da razlikujemo proizvode i varijante
-                $key = $item['variant_id'] ? "v_{$item['variant_id']}" : "p_{$item['product_id']}";
-
-                $productPromotions[$key] = [
-                    'promotion_id'   => $promotion['id'],
-                    'product_id'     => $item['product_id'],
-                    'variant_id'     => $item['variant_id'] ?? null,
-                    'product_name'   => $item['name'],
-                    'original_price' => $originalPrice,
-                    'discount_percent' => $discount,
-                    'promo_price'    => $promoPrice,
-                    'promotion_name' => $promotion['name'],
-                    'custom_field_value' => $promotion['custom_field_value'] ?? $promotion['name']
-                ];
+            $zeroPricePromotions = [];
+            $candidate = $this->calculateBestPromotionCandidate($item, $activePromotions, [], $zeroPricePromotions);
+            if (isset($zeroPricePromotions[$promotion['id']])) {
+                $zeroPriceSkipped++;
+            }
+            if ($candidate && (int)$candidate['promotion_id'] === (int)$promotion['id']) {
+                $key = $this->getPromotionItemKey($item['product_id'], $item['variant_id'] ?? null);
+                $productPromotions[$key] = $candidate;
             }
         }
 
         $this->termsOwners = null;
-        $applyResults = $this->applyPromotionCandidatesBatch($productPromotions, $items);
-
-        return [
-            'processed' => $applyResults['processed'],
-            'errors' => $applyResults['errors'] + ($reconciliationResult['errors'] ?? 0),
-            'skipped' => count($items) - count($productPromotions) + ($applyResults['skipped'] ?? 0),
-            'visited' => count($items),
-            'next_cursor' => $nextCursor,
-            'diagnostics' => array_merge($applyResults['diagnostics'] ?? [], $reconciliationResult['diagnostics'] ?? []),
-            'cleaned' => $reconciledCount,
-            'omnibus_product_ids' => $this->mergeProductIdLists(
-                $applyResults['omnibus_product_ids'] ?? [],
-                $reconciliationResult['omnibus_product_ids'] ?? []
-            ),
-        ];
+        $results = $this->applyLockedCandidates($productPromotions, $items);
+        $results['skipped'] = $visited - count($productPromotions) + ($results['skipped'] ?? 0);
+        $results['zero_price_skipped'] = $zeroPriceSkipped;
+        return $results;
     }
+
+
 
     private function applyPromotionCandidatesBatch(array $productPromotions, array $sourceItems = []): array {
         $work = fn() => $this->applyLockedCandidates($productPromotions, $sourceItems);
@@ -1395,6 +1441,10 @@ class PromotionService {
      * Koristi se primarno za Webhook-ove.
      */
     public function syncProduct($productId) {
+        return $this->withProductPromotionRules((int)$productId, fn() => $this->syncProductUnderRulesLock($productId));
+    }
+
+    private function syncProductUnderRulesLock($productId) {
         // 1. Dohvati podatke o proizvodu i svim njegovim varijantama iz keša
         $items = $this->db->fetchAll("SELECT * FROM products_cache WHERE product_id = ? AND store_hash = ?", [$productId, $this->storeHash]);
         
@@ -1505,7 +1555,7 @@ class PromotionService {
             ));
         }
 
-        $value = (float)$normalized;
+        $value = round((float)$normalized, 2);
         if ($value <= 0 || $value >= 100) {
             throw new \InvalidArgumentException($this->translateMessage(
                 'promotions.validation.discount_range',
@@ -1514,7 +1564,7 @@ class PromotionService {
             ));
         }
 
-        return round($value, 2);
+        return $value;
     }
 
     private function buildPromotionPreviewRow(
@@ -1542,7 +1592,7 @@ class PromotionService {
         if ($skipOmnibusRevalidation) {
             $omnibus = $this->markOmnibusRevalidationSkipped($omnibus);
         }
-        $validation = $this->applyCostPriceGuard($omnibus, $item, $promoPrice);
+        $validation = $this->validateCalculatedPrice($omnibus, $item, $promoPrice);
 
         return [
             'id' => $item['id'],
@@ -1593,7 +1643,7 @@ class PromotionService {
         ) {
             $omnibus = $this->markOmnibusRevalidationSkipped($omnibus);
         }
-        $validation = $this->applyCostPriceGuard($omnibus, $product, $promoPrice);
+        $validation = $this->validateCalculatedPrice($omnibus, $product, $promoPrice);
 
         return [
             'id' => $promotion['id'],
@@ -1610,7 +1660,7 @@ class PromotionService {
         ] + $validation;
     }
 
-    private function calculateBestPromotionCandidate($product, $activePromotions, array $temporaryExcludedPromotionIds = []) {
+    private function calculateBestPromotionCandidate($product, $activePromotions, array $temporaryExcludedPromotionIds = [], ?array &$zeroPricePromotions = null) {
         $bestCandidate = null;
 
         foreach ($activePromotions as $promo) {
@@ -1629,6 +1679,9 @@ class PromotionService {
             }
 
             $candidate = $this->buildPromotionCandidate($product, $promo);
+            if ($candidate && $candidate['promo_price'] <= 0 && $zeroPricePromotions !== null) {
+                $zeroPricePromotions[$promotionId] = true;
+            }
             if (!$candidate || empty($candidate['will_apply'])) {
                 continue;
             }
@@ -1778,6 +1831,21 @@ class PromotionService {
             [],
             'Missing complete 30-day price history for this item.'
         );
+    }
+
+    private function validateCalculatedPrice(array $omnibus, array $item, float $promoPrice): array {
+        $validation = $this->applyCostPriceGuard($omnibus, $item, $promoPrice);
+        if ($promoPrice <= 0) {
+            $validation['will_apply'] = false;
+            $validation['promotion_invalid_reason'] = 'non_positive_promotion_price';
+            array_unshift($validation['promotion_invalid_reasons'], 'non_positive_promotion_price');
+            $validation['promotion_warning'] = $this->translateMessage(
+                'promotions.preview.non_positive_promotion_price',
+                [],
+                'The rounded promotion price must be greater than zero.'
+            );
+        }
+        return $validation;
     }
 
     private function applyCostPriceGuard(array $validation, array $item, float $promoPrice): array {
@@ -2216,9 +2284,10 @@ class PromotionService {
     private function savePromotionUpdateWithCorrectionRevision(
         $promotionId,
         array $data,
-        array $revision
+        array $revision,
+        bool $inTransaction = false
     ) {
-        $transactionStarted = $this->db->beginTransaction();
+        $transactionStarted = !$inTransaction && $this->db->beginTransaction();
 
         try {
             if ($this->isOmnibusEnabled()) {
