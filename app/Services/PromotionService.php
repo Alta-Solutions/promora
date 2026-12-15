@@ -179,6 +179,7 @@ class PromotionService {
      * Kreira novu promociju i zakazuje sync samo ako promocija pocinje odmah.
      */
     public function createPromotion(array $data) {
+        $this->validateCategoryConfiguration($data);
         return $this->savePromotionAndQueue(fn() => $this->createPromotionUnderRulesLock($data));
     }
 
@@ -187,8 +188,8 @@ class PromotionService {
         $status = $this->determinePromotionStatus($data['start_date'] ?? null, $data['end_date'] ?? null);
 
         // 1. Unos promocije u bazu
-        $sql = "INSERT INTO promotions (store_hash, name, custom_field_value, discount_percent, start_date, end_date, priority, filters, status, color, description, created_at, omnibus_terms_updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())";
+        $sql = "INSERT INTO promotions (store_hash, name, custom_field_value, discount_percent, start_date, end_date, priority, filters, status, color, description, category_assignment_enabled, promotion_category_id, created_at, omnibus_terms_updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())";
         
         $data['filters'] = PromotionFilters::from($data['filters'] ?? [])->forStorage();
         $filtersJson = json_encode($data['filters'], JSON_THROW_ON_ERROR);
@@ -204,19 +205,22 @@ class PromotionService {
             $filtersJson,
             $status,
             $data['color'] ?? '#3b82f6',
-            $data['description'] ?? ''
+            $data['description'] ?? '',
+            $data['category_assignment_enabled'], $data['promotion_category_id']
         ]);
         
         $promotionId = $this->db->lastInsertId();
         
         if ($status === 'active') {
             $this->queueActivationJobsForPromotion($promotionId);
+            if ($data['category_assignment_enabled']) $this->queueCategoryReconcile();
         }
         
         return $promotionId;
     }
 
     public function updatePromotion($promotionId, array $data, array $context = []) {
+        $this->validateCategoryConfiguration($data);
         return $this->savePromotionAndQueue(fn() => $this->updatePromotionUnderRulesLock($promotionId, $data, $context));
     }
 
@@ -225,6 +229,8 @@ class PromotionService {
         if (!$existingPromotion) {
             throw new \InvalidArgumentException("Promotion not found.");
         }
+        $categoryChanged = (int)($existingPromotion['category_assignment_enabled'] ?? 0) !== (int)$data['category_assignment_enabled']
+            || (int)($existingPromotion['promotion_category_id'] ?? 0) !== (int)($data['promotion_category_id'] ?? 0);
 
         $data['discount_percent'] = $this->validateDiscountPercent($data['discount_percent'] ?? null);
         $status = $this->determinePromotionStatus($data['start_date'] ?? null, $data['end_date'] ?? null);
@@ -259,6 +265,7 @@ class PromotionService {
                 $this->finalizePromotionArchive((int)$promotionId, 'promotion_update');
             }
         }
+        if ($categoryChanged) $this->queueCategoryReconcile();
 
         return $result;
     }
@@ -285,7 +292,9 @@ class PromotionService {
             $this->finalizePromotionArchive((int)$promotionId, 'manual_delete');
         }
 
-        return $this->promotionModel->delete($promotionId);
+        $deleted = $this->promotionModel->delete($promotionId);
+        if ($deleted) $this->queueCategoryReconcile();
+        return $deleted;
     }
 
     public function queuePromotionCleanup($promotionId, ?int $totalItems = null, bool $queueOmnibus = true): array {
@@ -403,6 +412,47 @@ class PromotionService {
         return $status !== 'active' && $appliedProducts > 0;
     }
 
+    private function validateCategoryConfiguration(array &$data): void {
+        $enabled = !empty($data['category_assignment_enabled']);
+        $rawId = $data['promotion_category_id'] ?? null;
+        if (!$enabled) {
+            $data['category_assignment_enabled'] = 0;
+            $data['promotion_category_id'] = null;
+            return;
+        }
+        if (!is_scalar($rawId) || !ctype_digit((string)$rawId) || (int)$rawId <= 0) {
+            throw new \InvalidArgumentException('Select an existing promotion category.');
+        }
+        $categoryId = (int)$rawId;
+        if (!$this->api->getPromotionCategory($categoryId)) {
+            throw new \InvalidArgumentException('The selected promotion category does not exist in this store.');
+        }
+        $filters = $data['filters'] ?? [];
+        $filters = is_string($filters) ? json_decode($filters, true) : $filters;
+        if (is_array($filters) && $this->usesCategoryAsFilter($filters, $categoryId)) {
+            throw new \InvalidArgumentException('The promotion category cannot also be a category filter.');
+        }
+        $data['category_assignment_enabled'] = 1;
+        $data['promotion_category_id'] = $categoryId;
+    }
+
+    private function usesCategoryAsFilter(array $filters, int $categoryId): bool {
+        foreach ($filters as $key => $value) {
+            if (($key === 'categories:in' || ($key === 'value' && ($filters['type'] ?? null) === 'categories:in'))) {
+                $values = is_array($value) ? $value : explode(',', (string)$value);
+                foreach ($values as $item) {
+                    if (is_numeric($item) && (int)$item === $categoryId) return true;
+                }
+            }
+            if (is_array($value) && $this->usesCategoryAsFilter($value, $categoryId)) return true;
+        }
+        return false;
+    }
+
+    public function queueCategoryReconcile(): void {
+        (new QueueService($this->storeHash, $this->db))->createJobIfNotOpen('category_reconcile');
+    }
+
     /**
      * Umesto da sinhronizuje sve odjednom, ova metoda kreira Job-ove
      * za svaku aktivnu promociju pojedinačno.
@@ -415,6 +465,10 @@ class PromotionService {
         // 1. Održavanje: Ažuriraj statuse i obriši istekle
         $queue = new QueueService($this->storeHash);
         $this->promotionModel->updateStatuses();
+        if ($this->db->fetchOne("SELECT 1 FROM promotions WHERE store_hash=? AND category_assignment_enabled=1 LIMIT 1", [$this->storeHash])
+            || $this->db->fetchOne('SELECT 1 FROM promotion_category_assignments WHERE store_hash=? LIMIT 1', [$this->storeHash])) {
+            $this->queueCategoryReconcile();
+        }
         
         $promotions = $this->promotionModel->findActive();
         $expiredCleanupJobs = 0;

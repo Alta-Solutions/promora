@@ -113,6 +113,14 @@ The sync flow calculates best promotion candidates, updates BigCommerce prices
 and custom fields, updates `products_cache`, logs effective price changes, and
 records rows in `promotion_products`.
 
+Promotions can optionally assign their applied parent products to one existing
+category. The selector is a searchable category tree and stores one category ID.
+The `category_reconcile` worker job derives desired assignments from current
+`promotion_products` ownership, tracks whether each assignment predated the
+promotion, and removes only assignments created by the app after all promotions
+release them. The scheduler queues a reconciliation sweep to recover interrupted
+jobs. Category assignment writes update the local cache and category index.
+
 When a queued promotion sync, manual single-promotion resync, or cleanup changes
 `sale_price`, the worker queues `omnibus_sync_products` with only the affected
 parent product IDs. Promotion and cleanup jobs are processed before Omnibus jobs

@@ -70,6 +70,13 @@ run with `--dry-run`.
 - View-only JavaScript/CSS changes: PHP syntax checks for the view and manual browser verification when behavior is interactive.
 - DB query changes: add tests where possible and inspect `store_hash` scoping.
 
+Promotion category assignment tests use a fake BigCommerce API. Run
+`vendor\bin\phpunit.bat app\Services\PromotionCategoryApiTest.php` and
+`vendor\bin\phpunit.bat app\Services\PromotionCategoryConfigurationTest.php`.
+The `PromotionCategoryMariaDbTest.php` scenario needs the isolated MariaDB
+fixture described below; it verifies overlapping promotions, pre-existing
+assignments, lost responses, and store isolation.
+
 ## Operational regression tests
 
 Run the full suite with `vendor\bin\phpunit.bat app`. The MariaDB tests require

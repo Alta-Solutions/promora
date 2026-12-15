@@ -322,6 +322,7 @@ class QueueService {
                     WHEN 'cleanup_promotion_field' THEN 23
                     WHEN 'omnibus_sync_products' THEN 25
                     WHEN 'webhook_event' THEN 30
+                    WHEN 'category_reconcile' THEN 35
                     WHEN 'omnibus_sync' THEN 40
                     ELSE 50
                 END,
@@ -401,6 +402,7 @@ class QueueService {
                     WHEN 'cleanup_promotion_field' THEN 23
                     WHEN 'omnibus_sync_products' THEN 25
                     WHEN 'webhook_event' THEN 30
+                    WHEN 'category_reconcile' THEN 35
                     WHEN 'omnibus_sync' THEN 40
                     ELSE 50
                 END,
