@@ -105,6 +105,7 @@ class PromotionController {
         $allowedCustomFields = $settings['allowed_filters'] ?? [];
         // Load categories and brands from CACHE
         $categories = $this->api->getCategories();
+        $promotionCategories = $this->api->getPromotionCategories();
         $brands = $this->api->getBrands();
         
         // Get cache statistics
@@ -133,6 +134,7 @@ class PromotionController {
         $settings = $this->getStoreSettings();
         $allowedCustomFields = $settings['allowed_filters'] ?? [];
         $categories = $this->api->getCategories();
+        $promotionCategories = $this->api->getPromotionCategories();
         $brands = $this->api->getBrands();
         $cacheStats = $this->cacheService->getCacheStats();
         $duplicatePromotion = $this->buildDuplicatePromotionDraft($sourcePromotion);
@@ -188,6 +190,7 @@ class PromotionController {
         $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
         $canUseActivePromotionCorrection = $this->canUseActivePromotionCorrection();
         $categories = $this->api->getCategories();
+        $promotionCategories = $this->api->getPromotionCategories();
         $brands = $this->api->getBrands();
         
         include __DIR__ . '/../Views/layouts/header.php';
@@ -346,7 +349,9 @@ class PromotionController {
             'priority' => $_POST['priority'] ?? 0,
             'filters' => $this->getSubmittedFilters(),
             'color' => $_POST['color'] ?? '#3b82f6',
-            'description' => $_POST['description'] ?? ''
+            'description' => $_POST['description'] ?? '',
+            'category_assignment_enabled' => isset($_POST['category_assignment_enabled']) ? 1 : 0,
+            'promotion_category_id' => $_POST['promotion_category_id'] ?? null,
         ];
     }
 

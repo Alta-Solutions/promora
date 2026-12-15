@@ -2,6 +2,13 @@
 
 ## Priprema instalacije
 
+Za opcionalno dodavanje proizvoda u kategoriju, prije pokretanja nove verzije
+workera primijeniti migraciju `202612150001_promotion_category_assignments`.
+Postojeće promocije ostaju s isključenom opcijom. Novi `category_reconcile` posao
+koristi postojeći scheduler i worker; dodatni cron nije potreban. Na probnoj
+prodavnici provjeriti dodavanje i uklanjanje jednog proizvoda te da kategorija
+koja je već bila dodijeljena ostaje poslije isteka promocije.
+
 1. Zaustaviti stari scheduler i worker i sačekati kraj aktivnih procesa. Sačuvati bazu i popis cron zadataka. Na kopiji iste baze provjeriti rokove promocija, aktivna vlasništva i tip vremenske kolone u tabeli webhook događaja. Migracija pretvara DATE u DATETIME. Za već izgubljene sate operator mora provjeriti originalni raspored.
 2. Pokrenuti `php bin/migrate.php --status`, zatim `php bin/migrate.php --up`. Nove instalacije prolaze iste migracije kroz installer. Provjeriti dozvole za ALTER, indekse, generisane kolone i trigere. Ponovljeni `--up` nakon uspjeha treba da prijavi da nema novih migracija.
 3. Ako migracija prijavi višestrukog vlasnika, pregledati grupe iz upita ispod. Uporediti istoriju primjene, cijenu i vrijeme s BigCommerce evidencijom. Sačuvati redove prije ručnog razrješenja i ponoviti migraciju. Druge prodavnice mogu imati iste ID-eve proizvoda.

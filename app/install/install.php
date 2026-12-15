@@ -107,6 +107,8 @@ try {
             `end_date` DATETIME NOT NULL,
             `priority` INT NOT NULL DEFAULT 0,
             `filters` JSON NOT NULL,
+            `category_assignment_enabled` TINYINT(1) NOT NULL DEFAULT 0,
+            `promotion_category_id` INT UNSIGNED NULL,
             `status` VARCHAR(50) NOT NULL DEFAULT 'inactive',
             `color` VARCHAR(20) NULL,
             `description` TEXT NULL,
@@ -114,6 +116,24 @@ try {
             `omnibus_terms_updated_at` DATETIME NULL,
             `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             INDEX `idx_store_hash_status` (`store_hash`, `status`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
+        "CREATE TABLE IF NOT EXISTS `promotion_category_claims` (
+            `store_hash` VARCHAR(255) NOT NULL,
+            `promotion_id` INT NOT NULL,
+            `product_id` INT UNSIGNED NOT NULL,
+            `category_id` INT UNSIGNED NOT NULL,
+            PRIMARY KEY (`store_hash`, `promotion_id`, `product_id`, `category_id`),
+            INDEX `idx_store_product_category` (`store_hash`, `product_id`, `category_id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
+
+        "CREATE TABLE IF NOT EXISTS `promotion_category_assignments` (
+            `store_hash` VARCHAR(255) NOT NULL,
+            `product_id` INT UNSIGNED NOT NULL,
+            `category_id` INT UNSIGNED NOT NULL,
+            `preexisting` TINYINT(1) NOT NULL DEFAULT 0,
+            `state` VARCHAR(20) NOT NULL DEFAULT 'pending_add',
+            PRIMARY KEY (`store_hash`, `product_id`, `category_id`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;",
 
         // Tabela za vezu proizvoda i promocija

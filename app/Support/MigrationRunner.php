@@ -210,6 +210,22 @@ class MigrationRunner {
                 $this->addColumn('products_cache', 'category_index_ready', 'TINYINT(1) NOT NULL DEFAULT 0');
                 $this->addIndex('products_cache', 'idx_category_backfill', ['store_hash', 'category_index_ready', 'id']);
             },
+            '202612150001_promotion_category_assignments' => function (): void {
+                $this->addColumn('promotions', 'category_assignment_enabled', 'TINYINT(1) NOT NULL DEFAULT 0');
+                $this->addColumn('promotions', 'promotion_category_id', 'INT UNSIGNED NULL');
+                $this->db->query("CREATE TABLE IF NOT EXISTS promotion_category_claims (
+                    store_hash VARCHAR(255) NOT NULL, promotion_id INT NOT NULL,
+                    product_id INT UNSIGNED NOT NULL, category_id INT UNSIGNED NOT NULL,
+                    PRIMARY KEY (store_hash,promotion_id,product_id,category_id),
+                    INDEX idx_store_product_category (store_hash,product_id,category_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+                $this->db->query("CREATE TABLE IF NOT EXISTS promotion_category_assignments (
+                    store_hash VARCHAR(255) NOT NULL, product_id INT UNSIGNED NOT NULL,
+                    category_id INT UNSIGNED NOT NULL, preexisting TINYINT(1) NOT NULL DEFAULT 0,
+                    state VARCHAR(20) NOT NULL DEFAULT 'pending_add',
+                    PRIMARY KEY (store_hash,product_id,category_id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+            },
         ];
     }
 

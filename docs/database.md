@@ -70,6 +70,18 @@ Key fields:
 - `status`
 - `color`
 - `description`
+- `category_assignment_enabled`
+- `promotion_category_id`
+
+The promotion category uses a pre-existing store category. Both values are
+optional for existing promotions and default to disabled.
+
+### `promotion_category_claims` and `promotion_category_assignments`
+
+Claims record the active promotion/product/category relationship. Assignments
+record whether the product was already in the category and the write state for
+retry. Both tables are keyed by `store_hash` and product ID. Category membership
+is product-level even when a variant owns the promotion price.
 
 ### `promotion_products`
 

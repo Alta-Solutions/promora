@@ -1890,3 +1890,12 @@ body.promotion-product-picker-open {
         transform: rotate(360deg);
     }
 }
+.promotion-category-setting #promotion-category-picker { margin-top: 12px; }
+.promotion-category-setting #promotion-category-picker[hidden] { display: none; }
+.promotion-category-tree { max-height: 240px; overflow: auto; border: 1px solid #cfd7e6; border-radius: 4px; margin-top: 8px; }
+.promotion-category-row { display: flex; align-items: center; gap: 6px; min-height: 34px; }
+.promotion-category-row:nth-child(odd) { background: #f5f7fb; }
+.promotion-category-row label { display: flex; align-items: center; gap: 8px; cursor: pointer; flex: 1; }
+.promotion-category-toggle { width: 26px; border: 0; background: transparent; cursor: pointer; }
+.promotion-category-toggle:disabled { cursor: default; }
+.promotion-category-selected { color: #334155; font-size: 13px; margin: 8px 0 4px; }

@@ -338,6 +338,18 @@ do {
             if (!$jobCompleted) {
                 continue;
             }
+        } elseif ($job['job_type'] === 'category_reconcile') {
+            $categoryService = new \App\Services\PromotionCategoryService($db, new \App\Services\BigCommerceAPI($job['store_hash']));
+            $afterProductId = (int)($state['after_product_id'] ?? 0);
+            do {
+                $results = $categoryService->reconcilePage($afterProductId, $batchSize);
+                $afterProductId = $results['after_product_id'];
+                $processedCount += $results['visited'];
+                $successCount += $results['visited'];
+                $state['after_product_id'] = $afterProductId;
+                if (!$save($results['visited'] === $batchSize)) break;
+            } while ($results['visited'] === $batchSize);
+            if (!$jobCompleted) continue;
         } elseif ($job['job_type'] === 'omnibus_sync_products') {
             $productIds = $queue->extractProductIdsFromPayload($job['payload'] ?? null);
             logMsg("Processing Targeted Omnibus Sync Job for store {$job['store_hash']}... Products: " . count($productIds));
@@ -447,6 +459,12 @@ do {
 
         if (!$jobCompleted) {
             continue;
+        }
+        if (in_array($job['job_type'], ['sync_promotion', 'single_sync', 'cleanup', 'cleanup_single',
+            'webhook_event', 'retry_promotion_product', 'resume_correction'], true)) {
+            $hasCategoryConfig = $db->fetchOne('SELECT 1 FROM promotions WHERE store_hash=? AND category_assignment_enabled=1 LIMIT 1', [$job['store_hash']]);
+            $hasCategoryRows = $db->fetchOne('SELECT 1 FROM promotion_category_assignments WHERE store_hash=? LIMIT 1', [$job['store_hash']]);
+            if ($hasCategoryConfig || $hasCategoryRows) $promotionService->queueCategoryReconcile();
         }
         queueTargetedOmnibusSyncIfNeeded($db, $job, $omnibusProductIds);
         $state['processed'] = $processedCount;

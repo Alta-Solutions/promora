@@ -796,6 +796,66 @@ class BigCommerceAPI {
         $response = $this->request('GET', 'catalog/categories?limit=250');
         return $response['body']['data'] ?? [];
     }
+
+    public function getPromotionCategories(): array {
+        $categories = [];
+        $page = 1;
+        do {
+            $response = $this->request('GET', "catalog/trees/categories?limit=250&page={$page}");
+            $body = $response['body'] ?? [];
+            array_push($categories, ...($body['data'] ?? []));
+            $totalPages = (int)($body['meta']['pagination']['total_pages'] ?? $page);
+            $page++;
+        } while ($page <= $totalPages);
+        return $categories;
+    }
+
+    public function getPromotionCategory(int $categoryId): ?array {
+        $response = $this->request('GET', "catalog/trees/categories?id:in={$categoryId}&limit=1");
+        foreach ($response['body']['data'] ?? [] as $category) {
+            if ((int)($category['id'] ?? 0) === $categoryId) {
+                return $category;
+            }
+        }
+        return null;
+    }
+
+    public function hasProductCategoryAssignment(int $productId, int $categoryId): bool {
+        $response = $this->request('GET', "catalog/products/category-assignments?product_id:in={$productId}&category_id:in={$categoryId}&limit=1");
+        foreach ($response['body']['data'] ?? [] as $assignment) {
+            if ((int)$assignment['product_id'] === $productId && (int)$assignment['category_id'] === $categoryId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public function getProductCategoryIds(int $productId): array {
+        $ids = [];
+        $page = 1;
+        do {
+            $response = $this->request('GET', "catalog/products/category-assignments?product_id:in={$productId}&limit=250&page={$page}");
+            $body = $response['body'] ?? [];
+            foreach ($body['data'] ?? [] as $assignment) {
+                if ((int)($assignment['product_id'] ?? 0) === $productId) {
+                    $ids[] = (int)$assignment['category_id'];
+                }
+            }
+            $totalPages = (int)($body['meta']['pagination']['total_pages'] ?? $page);
+            $page++;
+        } while ($page <= $totalPages);
+        return array_values(array_unique($ids));
+    }
+
+    public function addProductCategoryAssignment(int $productId, int $categoryId): void {
+        $this->request('PUT', 'catalog/products/category-assignments', [[
+            'product_id' => $productId, 'category_id' => $categoryId,
+        ]]);
+    }
+
+    public function removeProductCategoryAssignment(int $productId, int $categoryId): void {
+        $this->request('DELETE', "catalog/products/category-assignments?product_id:in={$productId}&category_id:in={$categoryId}");
+    }
     
     public function getBrands() {
         $response = $this->request('GET', 'catalog/brands?limit=250');
@@ -925,6 +985,20 @@ class BigCommerceAPI {
     private function extractProductIdsForWrite(string $endpoint, $data = null): array {
         $path = trim(explode('?', $endpoint, 2)[0], '/');
         $productIds = [];
+
+        if ($path === 'catalog/products/category-assignments') {
+            if (is_array($data)) {
+                foreach ($data as $item) {
+                    if (is_array($item) && !empty($item['product_id'])) {
+                        $productIds[] = (int)$item['product_id'];
+                    }
+                }
+            }
+            if (preg_match('/(?:^|&)product_id:in=(\d+)(?:&|$)/', (string)parse_url($endpoint, PHP_URL_QUERY), $match)) {
+                $productIds[] = (int)$match[1];
+            }
+            return array_values(array_unique($productIds));
+        }
 
         if ($path === 'catalog/products' && is_array($data)) {
             foreach ($data as $item) {

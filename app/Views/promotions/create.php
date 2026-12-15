@@ -110,6 +110,8 @@
                             <small class="promotion-field-help"><?= trans_e('promotions.form.block_below_cost_price_help') ?></small>
                         </div>
 
+                        <?php require __DIR__ . '/category_assignment_control.php'; ?>
+
                         <div class="form-group promotion-field promotion-full-field">
                             <label class="form-label"><?= trans_e('promotions.form.color_label') ?></label>
                             <div class="promotion-color-row">
