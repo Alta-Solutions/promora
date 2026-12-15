@@ -8,6 +8,7 @@ class Database {
     private static $instance = null;
     private $pdo;
     private $storeHash = null;
+    private int $queryCount = 0;
     
     private function __construct() {
         try {
@@ -62,6 +63,7 @@ class Database {
     }
     
     public function query($sql, $params = []) {
+        $this->queryCount++;
         try {
             $stmt = $this->pdo->prepare($sql);
             $stmt->execute($params);
@@ -93,6 +95,32 @@ class Database {
         return $this->pdo->lastInsertId();
     }
     
+    public function getQueryCount(): int {
+        return $this->queryCount;
+    }
+
+    public function inTransaction(): bool {
+        return $this->pdo?->inTransaction() ?? false;
+    }
+
+    public function transaction(callable $work) {
+        if ($this->inTransaction()) {
+            return $work();
+        }
+
+        $this->beginTransaction();
+        try {
+            $result = $work();
+            $this->commit();
+            return $result;
+        } catch (\Throwable $error) {
+            if ($this->inTransaction()) {
+                $this->rollback();
+            }
+            throw $error;
+        }
+    }
+
     public function beginTransaction() {
         return $this->pdo->beginTransaction();
     }

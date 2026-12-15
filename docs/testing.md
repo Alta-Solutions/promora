@@ -83,3 +83,5 @@ test process. Optional credentials are `PROMORA_TEST_USER` and
 The fixture covers parent ownership, operator decisions, lost-response recovery,
 partial correction finalization, expiring leases on two independent connections,
 retention across stores, interrupted catalog refresh and grouped history parity.
+
+Za regresije asinhronog pregleda promocija pokrenuti `node --test tests/promotion-preview.test.cjs`.

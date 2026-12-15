@@ -509,6 +509,8 @@ class WebhookService {
 
         try {
             $this->handleWebhookEvent($eventId, $metadata);
+        } catch (PromotionRulesBusy $busy) {
+            throw $busy;
         } catch (\Throwable $e) {
             $this->fail(500, "Error processing queued webhook event #{$eventId}: " . $e->getMessage());
             $this->markWebhookEventFailed($eventId, $e->getMessage());
@@ -644,18 +646,17 @@ class WebhookService {
             throw new \RuntimeException("Store context not set for deleting product cache.");
         }
 
-        $this->db->query(
-            "DELETE FROM products_cache WHERE product_id = ? AND store_hash = ?",
-            [$productId, $storeHash]
-        );
-        $this->db->query(
-            "DELETE FROM product_custom_field_index WHERE product_id = ? AND store_hash = ?",
-            [$productId, $storeHash]
-        );
-        $this->db->query(
-            "DELETE FROM promotion_products WHERE product_id = ? AND store_hash = ?",
-            [$productId, $storeHash]
-        );
+        $guard = new PriceOwnershipService($this->db, $this->api, $storeHash);
+        $guard->withPromotionRules(fn() => $guard->locked([['product_id' => $productId]], function () use ($storeHash, $productId): void {
+            $index = new ProductCategoryIndex($this->db, $storeHash);
+            $this->db->transaction(function () use ($storeHash, $productId, $index): void {
+                $params = [$storeHash, $productId];
+                $this->db->query('DELETE FROM products_cache WHERE store_hash=? AND product_id=?', $params);
+                $index->deleteProduct((int)$productId);
+                $this->db->query('DELETE FROM product_custom_field_index WHERE store_hash=? AND product_id=?', $params);
+                $this->db->query('DELETE FROM promotion_products WHERE store_hash=? AND product_id=?', $params);
+            });
+        }));
     }
 
     protected function reEvaluatePromotionsForProduct($productId) {

@@ -6,6 +6,34 @@ use App\Models\Database;
 final class PriceOwnershipService {
     public function __construct(private Database $db, private BigCommerceAPI $api, private string $store) {}
 
+    private int $rulesLockWaitMs = 0;
+    private bool $holdingRulesLock = false;
+
+    public function rulesLockWaitMs(): int {
+        return $this->rulesLockWaitMs;
+    }
+
+    public function withPromotionRules(callable $work) {
+        if ($this->holdingRulesLock) {
+            return $work();
+        }
+
+        $key = 'promotion_rules:' . sha1($this->store);
+        $started = hrtime(true);
+        $acquired = $this->db->fetchOne('SELECT GET_LOCK(?, 5) AS acquired', [$key]);
+        $this->rulesLockWaitMs += (int)round((hrtime(true) - $started) / 1e6);
+        if (empty($acquired['acquired'])) {
+            throw new PromotionRulesBusy('Promotion sync is busy. Please try again.');
+        }
+        $this->holdingRulesLock = true;
+        try {
+            return $work();
+        } finally {
+            $this->holdingRulesLock = false;
+            $this->db->fetchOne('SELECT RELEASE_LOCK(?)', [$key]);
+        }
+    }
+
     public function locked(array $items, callable $work) {
         $ids = array_unique(array_column($items, 'product_id'));
         sort($ids, SORT_NUMERIC);

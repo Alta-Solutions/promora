@@ -120,7 +120,7 @@ class PromotionApplicationCorrectionService {
 
         $this->db->setStoreContext($storeHash);
         $service = $this->getPromotionService();
-        return $service->withProductLock($productId, function () use ($storeHash,$productId,$variantId,$promotionId,$reason,$actorContext,$visibilityConfirmed) {
+        return $service->withProductPromotionRules($productId, function () use ($storeHash,$productId,$variantId,$promotionId,$reason,$actorContext,$visibilityConfirmed) {
             $pending = $this->db->fetchOne("SELECT * FROM promotion_application_corrections
                 WHERE store_hash=? AND product_id=? AND variant_id <=> ? AND promotion_id=? AND status='pending'
                 ORDER BY id DESC LIMIT 1", [$storeHash,$productId,$variantId,$promotionId]);
@@ -168,7 +168,7 @@ class PromotionApplicationCorrectionService {
         if (!$row) {
             throw new \RuntimeException('Correction record missing.');
         }
-        $this->getPromotionService()->withProductLock((int)$row['product_id'], function () use ($store,$id) {
+        $this->getPromotionService()->withProductPromotionRules((int)$row['product_id'], function () use ($store,$id) {
             $row = $this->db->fetchOne("SELECT * FROM promotion_application_corrections WHERE store_hash=? AND id=? AND status='pending'", [$store,$id]);
             if ($row) {
                 $this->finishPending($row);

@@ -76,7 +76,8 @@ final class OperationsMariaDbTest extends TestCase {
         $service->syncSinglePromotion($promotion);
         self::assertSame(1,$api->writes);
         self::assertSame('73.0000',$this->db->fetchOne('SELECT previous_sale_price FROM promotion_products WHERE store_hash=?',[$store])['previous_sale_price']);
-        // A stale cleanup for an active campaign cannot remove ownership.
+        // Neither a previously scheduled global nor a single cleanup can touch the new active price.
+        $service->cleanupOwnersPage(null,50,0);
         $service->cleanupOwnersPage($promotion,50,0);
         self::assertSame(1,$api->writes);
         $this->db->query("UPDATE promotions SET status='expired',end_date=NOW()-INTERVAL 1 SECOND WHERE store_hash=? AND id=?",[$store,$promotion]);
@@ -293,5 +294,155 @@ PHP;
         $after = $maintenance->run('a',true);
         self::assertSame(1,$after['failed_webhooks']['deleted']);
         self::assertSame([2,3],array_column($db->fetchAll('SELECT id FROM webhook_events ORDER BY id'),'id'));
+    }
+
+    public function testPartialCategoryBackfillDoesNotHideRowsAndResumes(): void {
+        $store = $this->db->getStoreContext();
+        $other = $store . '_other';
+        $this->db->query("INSERT INTO bigcommerce_stores(store_hash,access_token,context,installed_at)
+            VALUES (?,'fixture','fixture',NOW()),(?,'fixture','fixture',NOW())", [$store,$other]);
+        $values = [];
+        for ($id = 1; $id <= 501; $id++) {
+            $values[] = [$store . '_' . $id, $store, $id, $id === 501 ? '["408"]' : '[408]'];
+        }
+        $values[] = [$other . '_1',$other,1,'[408]'];
+        $marks = implode(',', array_fill(0, count($values), "(?,?,?,'Fixture',10,?,NOW())"));
+        $this->db->query("INSERT INTO products_cache(id,store_hash,product_id,name,price,categories,cached_at)
+            VALUES $marks", array_merge(...$values));
+        $this->db->query("INSERT INTO product_category_index(store_hash,cache_row_id,product_id,category_id)
+            VALUES (?,?,1,408)", [$store,$store . '_1']);
+
+        $api = new class extends BigCommerceAPI {
+            public function __construct() {}
+        };
+        $cache = new ProductCacheService($this->db,$api);
+        $index = new ProductCategoryIndex($this->db,$store);
+        $filters = ['categories:in'=>[408]];
+        self::assertSame(501,$cache->countProductsByFilters($filters));
+        self::assertSame(500,$index->rebuildBatch());
+        self::assertSame(501,$cache->countProductsByFilters($filters));
+        self::assertSame(1,$index->rebuildBatch());
+        self::assertSame(501,$cache->countProductsByFilters($filters));
+        self::assertSame(0,$index->rebuildBatch());
+
+        $service = new PromotionService($this->db, $api);
+        $preview = $service->previewPromotionProducts($filters, 10, null, ['include_total'=>false]);
+        self::assertSame(501, $preview['total_products']);
+        $cursor = $preview['next_cursor'];
+        self::assertNotEmpty($cursor);
+        $before = $this->db->getQueryCount();
+        $withoutCount = $service->previewPromotionProducts($filters, 10, null, ['cursor'=>$cursor, 'include_total'=>false]);
+        $withoutQueries = $this->db->getQueryCount() - $before;
+        $before = $this->db->getQueryCount();
+        $withCount = $service->previewPromotionProducts($filters, 10, null, ['cursor'=>$cursor]);
+        self::assertSame($withoutQueries + 1, $this->db->getQueryCount() - $before);
+        self::assertNull($withoutCount['total_products']);
+        self::assertSame($withCount['products'], $withoutCount['products']);
+
+        self::assertSame(0,(int)$this->db->fetchOne(
+            'SELECT category_index_ready FROM products_cache WHERE store_hash=?', [$other]
+        )['category_index_ready']);
+    }
+
+    public function testChangingRulesStartsFreshAndZeroPriceDoesNotBlockNextItem(): void {
+        $store = $this->db->getStoreContext();
+        $this->db->query("INSERT INTO bigcommerce_stores(store_hash,access_token,context,installed_at)
+            VALUES (?,'fixture','fixture',NOW())", [$store]);
+        $this->db->query("INSERT INTO products_cache(id,store_hash,product_id,name,price,cached_at)
+            VALUES (?,?,1,'Small price',1,NOW()),(?,?,2,'Large price',100,NOW())",
+            [$store . '_1',$store,$store . '_2',$store]);
+
+        $other = (new \ReflectionClass(Database::class))->newInstanceWithoutConstructor();
+        (new \ReflectionMethod(Database::class,'__construct'))->invoke($other);
+        $api = new class($other, $store) extends BigCommerceAPI {
+            public array $writes = [];
+            public function __construct(private Database $other, private string $store) {}
+            protected function request($method,$endpoint,$data=null) {
+                if ($method !== 'GET' || $endpoint !== 'catalog/products/2') {
+                    throw new \LogicException('Unexpected fixture request');
+                }
+                return ['status'=>200,'body'=>['data'=>['id'=>2,'sale_price'=>null]]];
+            }
+            public function batchUpdateProducts($updates) {
+                $lock = $this->other->fetchOne('SELECT GET_LOCK(?,0) AS acquired', ['promotion_rules:' . sha1($this->store)]);
+                TestCase::assertSame(0,(int)$lock['acquired']);
+                $this->writes = array_merge($this->writes,$updates);
+                return [['success'=>true,'product_id'=>2]];
+            }
+            public function multiRequest(array $requests): array {
+                $results = [];
+                foreach ($requests as $key=>$request) {
+                    $results[$key] = ['status'=>200,'body'=>['data'=>$request['method']==='GET' ? [] : ['id'=>12]]];
+                }
+                return $results;
+            }
+        };
+        \Config::$CUSTOM_FIELD_NAME = 'Promotion';
+        $service = new PromotionService($this->db,$api);
+        $data = [
+            'name'=>'Sample','discount_percent'=>20,'start_date'=>date('Y-m-d H:i:s',time()-3600),
+            'end_date'=>date('Y-m-d H:i:s',time()+3600),'filters'=>['product_id'=>2],
+        ];
+        $promotion = (int)$service->createPromotion($data);
+        $queue = new QueueService($store,$this->db);
+        $oldJob = $queue->claim();
+        self::assertSame($promotion,(int)$oldJob['promotion_id']);
+        $queue->checkpoint($oldJob,['processed'=>1,'cursor'=>['product_id'=>2,'variant_sort_id'=>0,'id'=>$store.'_2']], 'pending');
+        $data['discount_percent'] = 99.99;
+        $data['filters'] = [];
+        $service->updatePromotion($promotion,$data);
+
+        $fresh = $this->db->fetchOne("SELECT id,checkpoint FROM sync_jobs WHERE store_hash=? AND promotion_id=?
+            AND status='pending' AND checkpoint IS NULL", [$store,$promotion]);
+        self::assertNotSame((int)$oldJob['id'], (int)$fresh['id']);
+        $this->db->query("UPDATE sync_jobs SET status='completed' WHERE store_hash=? AND id=?", [$store,$oldJob['id']]);
+        self::assertSame((int)$fresh['id'],(int)$queue->claim()['id']);
+        $preview = $service->previewPromotionProducts([],99.99);
+        self::assertFalse($preview['products'][0]['will_apply']);
+        self::assertSame('non_positive_promotion_price',$preview['products'][0]['promotion_invalid_reason']);
+        $batch = $service->syncSinglePromotionBatch($promotion,10);
+        self::assertSame(1,$batch['zero_price_skipped']);
+        self::assertSame(1,$batch['processed']);
+        self::assertSame(0,$batch['errors']);
+        self::assertSame([2],array_column($api->writes,'product_id'));
+        self::assertEquals(0.01,$api->writes[0]['sale_price']);
+    }
+
+    public function testArrivalDuringClaimKeepsBothWebhookPayloads(): void {
+        $store = $this->db->getStoreContext();
+        $workerDb = (new \ReflectionClass(Database::class))->newInstanceWithoutConstructor();
+        (new \ReflectionMethod(Database::class,'__construct'))->invoke($workerDb);
+        $worker = new QueueService($store,$workerDb);
+        $incoming = new class($worker) extends Database {
+            public ?array $claimed = null;
+            public bool $claimOnLookup = false;
+            public function __construct(private QueueService $worker) {
+                (new \ReflectionMethod(Database::class,'__construct'))->invoke($this);
+            }
+            public function fetchOne($sql,$params = []) {
+                $result = parent::fetchOne($sql,$params);
+                if ($this->claimOnLookup && str_contains($sql,'checkpoint IS NULL AND attempts=0')) {
+                    $this->claimOnLookup = false;
+                    $this->claimed = $this->worker->claim();
+                }
+                return $result;
+            }
+        };
+        $producer = new QueueService($store,$incoming);
+        $first = $producer->createWebhookEventJob(1001);
+        $incoming->claimOnLookup = true;
+        $second = $producer->createWebhookEventJob(1002);
+        self::assertSame('claimed_during_merge',$second['reason']);
+        self::assertEquals($first['job_id'],$incoming->claimed['id']);
+        self::assertSame([1001],$worker->extractWebhookEventIdsFromPayload($incoming->claimed['payload']));
+        $next = $worker->claim();
+        self::assertEquals($second['job_id'],$next['id']);
+        self::assertSame([1002],$worker->extractWebhookEventIdsFromPayload($next['payload']));
+        $worker->deferForPromotionRules($next);
+        $deferred = $workerDb->fetchOne("SELECT status,attempts,checkpoint,next_run_at FROM sync_jobs WHERE store_hash=? AND id=?", [$store,$next['id']]);
+        self::assertSame('pending',$deferred['status']);
+        self::assertSame(0,(int)$deferred['attempts']);
+        self::assertNull($deferred['checkpoint']);
+        self::assertNotNull($deferred['next_run_at']);
     }
 }

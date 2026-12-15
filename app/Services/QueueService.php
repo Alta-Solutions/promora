@@ -66,6 +66,17 @@ class QueueService {
         }
     }
 
+    /** Called under the store's promotion rules lock in the transaction that saves the rules. */
+    public function queueFreshPromotionSync(int $promotionId): void {
+        $store = $this->requireStoreHash('schedule promotion sync');
+        $freshJob = $this->db->fetchOne("SELECT id FROM sync_jobs
+            WHERE store_hash=? AND promotion_id=? AND job_type='sync_promotion'
+              AND status='pending' AND checkpoint IS NULL AND attempts=0 LIMIT 1", [$store, $promotionId]);
+        if (!$freshJob) {
+            $this->createJob('sync_promotion', $promotionId);
+        }
+    }
+
     public function createOmnibusSyncJob(int $totalItems, bool $deduplicateOpenJobs = true): array {
         $storeHash = $this->requireStoreHash('create Omnibus sync job');
         $lockName = 'omnibus_sync:' . $storeHash;
@@ -354,6 +365,13 @@ class QueueService {
                 throw new \RuntimeException('Job reservation expired');
             }
         }
+    }
+
+    public function deferForPromotionRules(array $job): void {
+        $this->db->query("UPDATE sync_jobs SET status='pending', lease_token=NULL, lease_until=NULL,
+            next_run_at=DATE_ADD(NOW(), INTERVAL 5 SECOND), updated_at=NOW()
+            WHERE store_hash=? AND id=? AND status='processing' AND lease_token=? AND lease_until>=NOW()",
+            [$job['store_hash'], $job['id'], $job['lease_token']]);
     }
 
     /**

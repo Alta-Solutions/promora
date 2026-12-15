@@ -92,9 +92,10 @@ class PromotionController {
 
                 header('Location: ?route=promotions&success=created');
                 exit;
-            } catch (\InvalidArgumentException $e) {
-                http_response_code(422);
-                $formError = $e->getMessage();
+            } catch (\InvalidArgumentException | \App\Services\PromotionRulesBusy $e) {
+                $busy = $e instanceof \App\Services\PromotionRulesBusy;
+                http_response_code($busy ? 409 : 422);
+                $formError = $busy ? \trans('promotions.validation.sync_busy') : $e->getMessage();
                 $formDefaults = $this->buildFormDefaultsFromData($data);
             }
         }
@@ -166,9 +167,10 @@ class PromotionController {
 
                 header('Location: ?route=promotions&success=updated');
                 exit;
-            } catch (\InvalidArgumentException $e) {
-                http_response_code(422);
-                $formError = $e->getMessage();
+            } catch (\InvalidArgumentException | \App\Services\PromotionRulesBusy $e) {
+                $busy = $e instanceof \App\Services\PromotionRulesBusy;
+                http_response_code($busy ? 409 : 422);
+                $formError = $busy ? \trans('promotions.validation.sync_busy') : $e->getMessage();
                 $promotion = array_merge(
                     $this->promotionModel->findById($id) ?: ['id' => $id],
                     $this->buildFormDefaultsFromData($data)
@@ -196,8 +198,14 @@ class PromotionController {
     public function delete() {
         $id = $_GET['id'] ?? null;
         
-        if ($id) {
-            $this->promotionService->deletePromotion($id);
+        try {
+            if ($id) {
+                $this->promotionService->deletePromotion($id);
+            }
+        } catch (\App\Services\PromotionRulesBusy $busy) {
+            http_response_code(409);
+            echo \trans_e('promotions.validation.sync_busy');
+            return;
         }
         
         header('Location: ?route=promotions&success=deleted');
@@ -231,6 +239,7 @@ class PromotionController {
                     'start_date' => $_POST['start_date'] ?? null,
                     'change_type' => $this->getPreviewOmnibusChangeType(),
                     'cursor' => $_POST['cursor'] ?? null,
+                    'include_total' => ($_POST['include_total'] ?? '1') !== '0',
                     'search' => $_POST['search'] ?? '',
                 ]
             );

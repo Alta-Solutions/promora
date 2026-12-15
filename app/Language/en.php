@@ -252,6 +252,7 @@ return [
             'loading_values' => 'Loading values...',
         ],
         'preview' => [
+            'non_positive_promotion_price' => 'The rounded promotion price must be greater than zero.',
             'title' => 'Product preview',
             'refresh_list' => 'Refresh list',
             'search_placeholder' => 'Search product',
@@ -286,6 +287,7 @@ return [
         ],
         'validation' => [
             'discount_numeric' => 'Discount must be a number.',
+            'sync_busy' => 'Promotion sync is busy. Please try again.',
             'discount_range' => 'Discount must be greater than 0 and lower than 100.',
             'correction_mode_invalid' => 'Unsupported promotion correction mode.',
             'correction_active_only' => 'An Omnibus correction can be used only while the promotion remains active.',

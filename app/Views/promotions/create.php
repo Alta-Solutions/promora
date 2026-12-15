@@ -196,6 +196,8 @@
                     <button type="button" id="preview-load-more" class="btn btn-secondary promotion-preview-load-more" hidden>Load more</button>
                 </div>
 
+                <p id="preview-error" class="promotion-preview-error" role="status" hidden></p>
+
                 <div class="promotion-preview-table-wrap">
                     <table class="table promotion-preview-table">
                         <thead>
@@ -1007,16 +1009,14 @@ document.getElementById('promotionForm').addEventListener('submit', function(e) 
 renderFilters();
 </script>
 
+<script src="public/js/promotion-preview.js?v=<?= filemtime(ROOT_PATH . 'public/js/promotion-preview.js') ?>"></script>
 <script>
-// Auto-update preview when filters change
-let previewTimeout;
-let previewProducts = [];
-let previewNextCursor = null;
-let previewLastFingerprint = '';
-
 function schedulePreviewUpdate() {
-    clearTimeout(previewTimeout);
-    previewTimeout = setTimeout(() => updatePreview(false), 1000); // Update after 1s of inactivity
+    promotionPreview.schedule(1000);
+}
+
+function updatePreview() {
+    return promotionPreview.refresh();
 }
 
 function formatPreviewMoney(value) {
@@ -1068,23 +1068,14 @@ function bindPreviewOverrideButtons(tbody) {
     });
 }
 
-function pruneManualUnblocks(products) {
-}
-
 function renderPreviewRows(products) {
     const tbody = document.getElementById('preview-table-body');
-    const searchInput = document.getElementById('preview-search');
-    const searchTerm = (searchInput?.value || '').trim().toLowerCase();
 
     if (!tbody) {
         return;
     }
 
-    const visibleProducts = searchTerm
-        ? products.filter(product => `${product.name || ''} ${product.sku || ''}`.toLowerCase().includes(searchTerm))
-        : products;
-
-    if (visibleProducts.length === 0) {
+    if (products.length === 0) {
         tbody.innerHTML = `<tr><td colspan="8" class="promotion-preview-empty">${escapeHtml(appT('promotions.preview.empty_filtered'))}</td></tr>`;
         return;
     }
@@ -1154,7 +1145,7 @@ function renderPreviewRows(products) {
         return `<span class="promotion-preview-omnibus-badge promotion-preview-omnibus-${escapeHtml(status)}">${escapeHtml(appT(labelKey))}</span>${warning}${action}`;
     };
 
-    tbody.innerHTML = visibleProducts.map(product => `
+    tbody.innerHTML = products.map(product => `
         <tr class="${product.will_apply ? '' : 'promotion-preview-row-invalid'}">
             <td>
                 <div class="promotion-preview-name">${escapeHtml(product.name || '')}</div>
@@ -1176,83 +1167,27 @@ function renderPreviewRows(products) {
     bindPreviewOverrideButtons(tbody);
 }
 
-function applyPreviewSearch() {
-    updatePreview(false);
-}
-
-function buildPreviewFingerprint(filtersObj) {
-    return JSON.stringify({
-        filters: filtersObj,
-        discount: document.getElementById('promo-discount').value || 0,
-        startDate: document.getElementById('start-date')?.value || '',
-        search: document.getElementById('preview-search')?.value || ''
-    });
-}
-
-async function updatePreview(loadMore = false) {
-    const filtersObj = buildFiltersPayload();
-    const fingerprint = buildPreviewFingerprint(filtersObj);
-    if (!loadMore && fingerprint !== previewLastFingerprint) {
-        previewProducts = [];
-        previewNextCursor = null;
-        previewLastFingerprint = fingerprint;
-    }
-    if (loadMore && !previewNextCursor) {
-        return;
-    }
-    
-    const discount = document.getElementById('promo-discount').value || 0;
-    
-    try {
-        const params = new URLSearchParams();
-        params.append('_csrf_token', csrfToken);
-        params.append('filters', JSON.stringify(filtersObj));
-        params.append('discount_percent', discount);
-        params.append('start_date', document.getElementById('start-date')?.value || '');
-        params.append('search', document.getElementById('preview-search')?.value || '');
-        if (loadMore && previewNextCursor) {
-            params.append('cursor', previewNextCursor);
-        }
-
-        const response = await fetch('?route=promotions&action=preview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: params
-        });
-        
-        const result = await response.json();
-        
-        if (result.success) {
-            const data = result.data;
-            const products = data.products || [];
-            pruneManualUnblocks(products);
-            
-            document.getElementById('preview-count').textContent = data.total_products;
-            previewProducts = loadMore ? previewProducts.concat(products) : products;
-            previewNextCursor = data.next_cursor || null;
-            const loadMoreButton = document.getElementById('preview-load-more');
-            if (loadMoreButton) {
-                loadMoreButton.hidden = !data.has_more;
-                loadMoreButton.disabled = false;
-            }
-            renderPreviewRows(previewProducts);
-        } else {
-            document.getElementById('preview-table-body').innerHTML = `<tr><td colspan="6" class="promotion-preview-empty promotion-preview-error">${escapeHtml(result.error || appT('common.unknown_error'))}</td></tr>`;
-        }
-    } catch (error) {
-        console.error(appT('promotions.preview.preview_error'), error);
-        document.getElementById('preview-table-body').innerHTML = `<tr><td colspan="6" class="promotion-preview-empty promotion-preview-error">${escapeHtml(appT('promotions.preview.load_error'))}</td></tr>`;
-    }
-}
-
-document.getElementById('preview-search')?.addEventListener('input', applyPreviewSearch);
-document.getElementById('promo-discount')?.addEventListener('input', schedulePreviewUpdate);
-document.getElementById('block-below-cost-price')?.addEventListener('change', schedulePreviewUpdate);
-document.getElementById('preview-load-more')?.addEventListener('click', function() {
-    this.disabled = true;
-    updatePreview(true);
+const promotionPreview = createPromotionPreview({
+    readInputs: () => ({
+        _csrf_token: csrfToken,
+        filters: JSON.stringify(buildFiltersPayload()),
+        discount_percent: document.getElementById('promo-discount').value || 0,
+        start_date: document.getElementById('start-date')?.value || '',
+        search: document.getElementById('preview-search')?.value || '',
+    }),
+    renderRows: renderPreviewRows,
+    count: document.getElementById('preview-count'),
+    more: document.getElementById('preview-load-more'),
+    error: document.getElementById('preview-error'),
+    loadError: appT('promotions.preview.load_error'),
 });
 
-// Initial preview
-setTimeout(updatePreview, 500);
+document.getElementById('preview-search')?.addEventListener('input', () => promotionPreview.schedule(300));
+document.getElementById('promo-discount')?.addEventListener('input', schedulePreviewUpdate);
+document.getElementById('block-below-cost-price')?.addEventListener('change', schedulePreviewUpdate);
+const previewStartDate = document.querySelector('.js-promotion-datetime-picker[data-target="start-date"]');
+previewStartDate?.addEventListener('input', schedulePreviewUpdate);
+previewStartDate?.addEventListener('change', schedulePreviewUpdate);
+document.getElementById('preview-load-more')?.addEventListener('click', () => promotionPreview.loadMore());
+promotionPreview.schedule(500);
 </script>

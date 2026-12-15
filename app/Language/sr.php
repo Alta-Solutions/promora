@@ -252,6 +252,7 @@ return [
             'loading_values' => 'Učitavanje vrednosti...',
         ],
         'preview' => [
+            'non_positive_promotion_price' => 'Zaokružena akcijska cena mora biti veća od nule.',
             'title' => 'Pregled proizvoda',
             'refresh_list' => 'Osveži listu',
             'search_placeholder' => 'Pretraži proizvod',
@@ -286,6 +287,7 @@ return [
         ],
         'validation' => [
             'discount_numeric' => 'Popust mora biti broj.',
+            'sync_busy' => 'Sinhronizacija promocija je u toku. Pokušajte ponovo.',
             'discount_range' => 'Popust mora biti veći od 0 i manji od 100.',
             'correction_mode_invalid' => 'Nepodržan režim ispravke promocije.',
             'correction_active_only' => 'Omnibus ispravka se može koristiti samo dok promocija ostaje aktivna.',
