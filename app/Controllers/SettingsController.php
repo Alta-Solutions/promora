@@ -79,6 +79,7 @@ class SettingsController {
         $filtersArray = is_array($rawInput) ? $rawInput : explode(',', (string)$rawInput);
         $filtersArray = $this->normalizeAllowedFilters($filtersArray);
 
+        $priceTargetBlocker = null;
         try {
             StoreSettings::ensureSettingsColumn($db);
             $store = $db->fetchOne(
@@ -116,7 +117,7 @@ class SettingsController {
 
             (new \App\Services\PromotionService($db))->withPromotionRules(function () use (
                 $db, $storeHash, $requestedPriceTarget, $filtersArray,
-                $promotionCustomFieldName, $language, $enableOmnibus
+                $promotionCustomFieldName, $language, $enableOmnibus, &$priceTargetBlocker
             ): void {
                 $db->beginTransaction();
                 try {
@@ -126,15 +127,9 @@ class SettingsController {
                 $requestedPriceTarget ??= StorePriceTarget::normalize($currentSettings['promotion_price_target'] ?? null);
                 $priceTargetChanged = StorePriceTarget::normalize($currentSettings['promotion_price_target'] ?? null) !== $requestedPriceTarget;
                 if ($priceTargetChanged) {
-                    $busy = $db->fetchOne("SELECT id FROM promotions WHERE store_hash=? AND status='active'
-                        AND start_date<=NOW() AND end_date>=NOW() LIMIT 1", [$storeHash]);
-                    $owners = $db->fetchOne('SELECT id FROM promotion_products WHERE store_hash=? LIMIT 1', [$storeHash]);
-                    $jobs = $db->fetchOne("SELECT id FROM sync_jobs WHERE store_hash=? AND status IN ('pending','processing')
-                        AND job_type IN ('sync_promotion','single_sync','cleanup','cleanup_single','webhook_event',
-                            'resume_correction','retry_promotion_product','verify_variants','cleanup_promotion_field',
-                            'omnibus_sync','omnibus_sync_products') LIMIT 1", [$storeHash]);
-                    if ($busy || $owners || $jobs) {
-                        throw new \DomainException('price_target_busy');
+                    $priceTargetBlocker = $this->findPriceTargetBlocker($db, $storeHash);
+                    if ($priceTargetBlocker !== null) {
+                        throw new \DomainException($priceTargetBlocker['key']);
                     }
                     if ($requestedPriceTarget === StorePriceTarget::PARENT) {
                         $unverified = $db->fetchOne('SELECT id FROM products_cache WHERE store_hash=?
@@ -163,7 +158,7 @@ class SettingsController {
                     $count = $this->countOmnibusParentProducts($db, $storeHash);
                     $queued = (new QueueService($storeHash))->createOmnibusSyncJob($count);
                     if (empty($queued['created'])) {
-                        throw new \DomainException('price_target_busy');
+                        throw new \DomainException('price_target_omnibus_queue');
                     }
                 }
                 $db->commit();
@@ -179,7 +174,7 @@ class SettingsController {
             header('Location: index.php?route=settings');
             exit;
         } catch (\DomainException $e) {
-            $_SESSION['flash_message'] = \trans('settings.flash.' . $e->getMessage());
+            $_SESSION['flash_message'] = \trans('settings.flash.' . $e->getMessage(), $priceTargetBlocker['params'] ?? []);
             $_SESSION['flash_type'] = 'error';
             header('Location: index.php?route=settings');
             exit;
@@ -190,6 +185,34 @@ class SettingsController {
             header('Location: index.php?route=settings');
             exit;
         }
+    }
+
+    private function findPriceTargetBlocker(Database $db, string $storeHash): ?array {
+        $promotion = $db->fetchOne("SELECT id FROM promotions WHERE store_hash=? AND status='active'
+            AND start_date<=NOW() AND end_date>=NOW() LIMIT 1", [$storeHash]);
+        if ($promotion) {
+            return ['key' => 'price_target_active_promotion', 'params' => ['id' => (int)$promotion['id']]];
+        }
+
+        $owner = $db->fetchOne('SELECT id, promotion_id FROM promotion_products WHERE store_hash=? LIMIT 1', [$storeHash]);
+        if ($owner) {
+            return ['key' => 'price_target_ownership', 'params' => [
+                'id' => (int)$owner['id'], 'promotion_id' => (int)$owner['promotion_id'],
+            ]];
+        }
+
+        $job = $db->fetchOne("SELECT id, job_type, status FROM sync_jobs WHERE store_hash=?
+            AND status IN ('pending','processing')
+            AND job_type IN ('sync_promotion','single_sync','cleanup','cleanup_single','webhook_event',
+                'resume_correction','retry_promotion_product','verify_variants','cleanup_promotion_field',
+                'omnibus_sync','omnibus_sync_products') ORDER BY id LIMIT 1", [$storeHash]);
+        if ($job) {
+            return ['key' => 'price_target_job', 'params' => [
+                'id' => (int)$job['id'], 'type' => $job['job_type'], 'status' => $job['status'],
+            ]];
+        }
+
+        return null;
     }
 
     public function triggerOmnibusSync() {

@@ -413,7 +413,10 @@ return [
         'products_count' => '{count} proizvoda',
         'flash' => [
             'invalid_price_target' => 'Odaberite valjanu razinu promotivne cijene.',
-            'price_target_busy' => 'Završite aktivne promocije i poslove s cijenama prije promjene razine.',
+            'price_target_active_promotion' => 'Promocija #{id} je aktivna. Završite je prije promjene razine cijene.',
+            'price_target_ownership' => 'Promocija #{promotion_id} još upravlja cijenom proizvoda (zapis #{id}). Pričekajte završetak čišćenja prije promjene razine cijene.',
+            'price_target_job' => 'Posao #{id} ({type}, {status}) mora završiti prije promjene razine cijene. Provjerite red poslova na nadzornoj ploči.',
+            'price_target_omnibus_queue' => 'Potrebno Omnibus osvježavanje nije se moglo zakazati. Pričekajte završetak otvorenog Omnibus posla i pokušajte ponovno.',
             'price_target_variant_sales' => 'Uklonite postojeće akcijske cijene varijanti prije prelaska na osnovni proizvod.',
             'price_target_cache_unknown' => 'Osvježite predmemoriju proizvoda prije prelaska na cijene osnovnog proizvoda.',
             'csrf_expired_settings' => 'Sesija je istekla. Postavke nisu spremljene.',

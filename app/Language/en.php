@@ -413,7 +413,10 @@ return [
         'products_count' => '{count} products',
         'flash' => [
             'invalid_price_target' => 'Select a valid promotion price level.',
-            'price_target_busy' => 'Finish active promotions and price jobs before changing the price level.',
+            'price_target_active_promotion' => 'Promotion #{id} is active. Finish it before changing the price level.',
+            'price_target_ownership' => 'Promotion #{promotion_id} still owns a product price (record #{id}). Complete its cleanup before changing the price level.',
+            'price_target_job' => 'Job #{id} ({type}, {status}) must finish before changing the price level. Check the job queue on the dashboard.',
+            'price_target_omnibus_queue' => 'The required Omnibus refresh could not be scheduled. Wait for any open Omnibus job to finish, then try again.',
             'price_target_variant_sales' => 'Clear existing variant sale prices before switching to parent pricing.',
             'price_target_cache_unknown' => 'Refresh the product cache before switching to parent pricing.',
             'csrf_expired_settings' => 'Your session has expired. Settings were not saved.',
