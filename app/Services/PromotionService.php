@@ -1075,6 +1075,10 @@ class PromotionService {
             return ['processed' => 0, 'errors' => 0, 'applied' => [], 'omnibus_product_ids' => []];
         }
 
+        foreach ($productPromotions as $promo) {
+            $this->requirePriceSnapshot($promo);
+        }
+
         $cached = [];
         foreach ($sourceItems as $source) {
             $cached[$this->getPromotionItemKey($source['product_id'],$source['variant_id'] ?? null)] = $source['sale_price'] ?? null;
@@ -1082,12 +1086,18 @@ class PromotionService {
         $stableOwners = [];
         $unchanged = [];
         $skipped = [];
+        $conflicts = 0;
         $writes = [];
         foreach ($productPromotions as $key => &$promo) {
             $itemKey = $this->getPromotionItemKey($promo['product_id'],$promo['variant_id'] ?? null);
             $promo['cached_sale_price'] = $cached[$itemKey] ?? null;
             $check = $this->ownership?->prepare($promo, false) ?? ['action' => 'write'];
-            if (in_array($check['action'], ['conflict','skip'], true)) {
+            if ($check['action'] === 'conflict') {
+                $conflicts++;
+                $skipped[] = $key;
+                continue;
+            }
+            if ($check['action'] === 'skip') {
                 $skipped[] = $key;
                 continue;
             }
@@ -1116,7 +1126,8 @@ class PromotionService {
         if (empty($appliedPromotions)) {
             return [
                 'processed' => 0,
-                'errors' => count($productPromotions), 'skipped' => count($skipped),
+                'errors' => count($productPromotions) + $conflicts,
+                'skipped' => count($skipped) - $conflicts,
                 'applied' => [],
                 'diagnostics' => $diagnostics,
                 'omnibus_product_ids' => []
@@ -1187,8 +1198,8 @@ class PromotionService {
         }
         $fieldErrors = count(array_filter($cfResults, fn($field) => empty($field['success'])));
         return [
-            'processed' => $completedCount, 'skipped' => count($skipped),
-            'errors' => $fieldErrors + count($productPromotions) - $completedCount,
+            'processed' => $completedCount, 'skipped' => count($skipped) - $conflicts,
+            'errors' => $fieldErrors + count($productPromotions) - $completedCount + $conflicts,
             'applied' => $appliedPromotions,
             'diagnostics' => $diagnostics,
             'omnibus_product_ids' => $this->extractUniqueProductIds($this->filterPromotionsWithSuccessfulPriceUpdates($writes, $priceResults)),
@@ -1311,9 +1322,15 @@ class PromotionService {
     private function restoreLockedItems(array $items, string $reason): array {
         $unchanged = [];
         $writes = [];
+        $conflicts = 0;
         foreach ($items as $key => &$item) {
             $check = $this->ownership?->prepare($item, true, $reason === 'promotion_cleanup') ?? ['action' => 'write'];
-            if (in_array($check['action'], ['skip','conflict'], true)) {
+            if ($check['action'] === 'conflict') {
+                $conflicts++;
+                unset($items[$key]);
+                continue;
+            }
+            if ($check['action'] === 'skip') {
                 unset($items[$key]);
                 continue;
             }
@@ -1379,7 +1396,7 @@ class PromotionService {
         }
         return [
             'processed' => count($restored),
-            'errors' => count($items) - count($restored),
+            'errors' => count($items) - count($restored) + $conflicts,
             'diagnostics' => $diagnostics,
             'omnibus_product_ids' => $this->extractUniqueProductIds($restored),
         ];
@@ -1474,6 +1491,9 @@ class PromotionService {
     }
 
     private function correctOwnedItem(array $item, ?array $replacement, ?int $correctionId, string $reason): array {
+        if ($replacement !== null) {
+            $this->requirePriceSnapshot($replacement);
+        }
         $target = $replacement ?? $item;
         $check = $this->ownership->prepare($target, $replacement === null, false, true);
         if (!in_array($check['action'], ['write','unchanged'], true)) {
@@ -1532,6 +1552,14 @@ class PromotionService {
         } catch (\Throwable $e) {
             $this->db->rollback();
             throw $e;
+        }
+    }
+
+    private function requirePriceSnapshot(array $candidate): void {
+        if (!isset($candidate['product_name'], $candidate['original_price'], $candidate['promo_price'])
+            || !is_numeric($candidate['original_price']) || (float)$candidate['original_price'] <= 0
+            || !is_numeric($candidate['promo_price']) || (float)$candidate['promo_price'] <= 0) {
+            throw new \RuntimeException('Cannot write a promotion price without a complete ownership snapshot.');
         }
     }
 

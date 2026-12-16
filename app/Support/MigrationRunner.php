@@ -210,7 +210,29 @@ class MigrationRunner {
                 $this->addColumn('products_cache', 'category_index_ready', 'TINYINT(1) NOT NULL DEFAULT 0');
                 $this->addIndex('products_cache', 'idx_category_backfill', ['store_hash', 'category_index_ready', 'id']);
             },
+            '202612160001_archive_store_hash_collation' => function (): void {
+                $ownerCollation = $this->storeHashCollation('promotion_products');
+                foreach (['promotion_archives', 'promotion_product_history'] as $table) {
+                    if ($this->storeHashCollation($table) !== $ownerCollation) {
+                        $this->db->query("ALTER TABLE `{$table}` MODIFY `store_hash`
+                            VARCHAR(255) CHARACTER SET utf8mb4 COLLATE {$ownerCollation} NOT NULL");
+                    }
+                }
+            },
         ];
+    }
+
+    private function storeHashCollation(string $table): string {
+        $row = $this->db->fetchOne(
+            "SELECT COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = 'store_hash'",
+            [$table]
+        );
+        $collation = (string)($row['COLLATION_NAME'] ?? '');
+        if (!preg_match('/^utf8mb4_[a-z0-9_]+$/', $collation)) {
+            throw new \RuntimeException("Unsupported store_hash collation for {$table}");
+        }
+        return $collation;
     }
 
     private function addColumn(string $table, string $column, string $type): void {

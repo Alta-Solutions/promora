@@ -110,6 +110,16 @@ final class PriceOwnershipService {
             throw new \RuntimeException("Cannot verify current price for product $pid");
         }
         $seen = self::price($remote['sale_price']);
+        if ($owner && (!$owner['prior_price_known'] || $owner['promo_price'] === null)) {
+            $recovered = $this->recoverLegacyOwnerSnapshot($owner, $remote,
+                is_array($decision) ? $decision : null, $keys[4]);
+            if ($recovered !== null) {
+                $owner = $recovered;
+                if (($decision['decision'] ?? '') === 'open') {
+                    $decision['decision'] = 'resolved';
+                }
+            }
+        }
         $expected = self::price($owner['promo_price'] ?? null);
         $prior = self::price($owner['previous_sale_price'] ?? null);
         $wanted = $restore ? $prior : self::price($item['promo_price']);
@@ -147,6 +157,83 @@ final class PriceOwnershipService {
             restoring=VALUES(restoring), target_price=VALUES(target_price), prior_price=VALUES(prior_price)",
             [$this->store,$pid,$vid,$promotion,(int)$restore,$wanted,$prior]);
         return ['action' => $seen === $wanted ? 'unchanged' : 'write', 'previous_sale_price' => $prior, 'target' => $wanted];
+    }
+
+    /** Recover only a legacy owner whose archived price and pre-promotion effective price agree. */
+    private function recoverLegacyOwnerSnapshot(array $owner, array $remote, ?array $decision, string $lifecycle): ?array {
+        if (($decision['decision'] ?? '') === 'apply' || ($decision['decision'] ?? '') === 'keep'
+            || !empty($owner['prior_price_known']) || $owner['promo_price'] !== null
+            || ($owner['previous_sale_price'] ?? null) !== null
+            || empty($owner['first_applied_at'])) {
+            return null;
+        }
+        $seen = self::price($remote['sale_price'] ?? null);
+        $regular = self::price($remote['price'] ?? null);
+        if ($seen === null || $regular === null) {
+            return null;
+        }
+
+        $history = $this->db->fetchAll(
+            "SELECT original_price, promo_price, applied_at FROM promotion_product_history
+             WHERE store_hash=? AND promotion_id=? AND product_id=? AND variant_id <=> ?
+               AND removed_at IS NULL ORDER BY id DESC LIMIT 2",
+            [$this->store, $owner['promotion_id'], $owner['product_id'], $owner['variant_id'] ?? null]
+        );
+        if (count($history) !== 1 || (string)$history[0]['applied_at'] !== (string)$owner['first_applied_at']
+            || self::price($history[0]['promo_price']) !== $seen
+            || self::price($history[0]['original_price']) !== $regular) {
+            return null;
+        }
+        if (($decision['decision'] ?? '') === 'open'
+            && (($decision['expected_price'] ?? null) !== null
+                || self::price($decision['observed_price'] ?? null) !== $seen)) {
+            return null;
+        }
+
+        $prior = $this->db->fetchOne(
+            "SELECT price FROM product_price_history
+             WHERE store_hash=? AND product_id=? AND variant_id <=> ?
+               AND currency=(SELECT currency FROM bigcommerce_stores WHERE store_hash=?)
+               AND recorded_at < ? AND ignored_at IS NULL
+             ORDER BY recorded_at DESC, id DESC LIMIT 1",
+            [$this->store, $owner['product_id'], $owner['variant_id'] ?? null, $this->store, $owner['first_applied_at']]
+        );
+        if (self::price($prior['price'] ?? null) !== $regular) {
+            return null;
+        }
+
+        $changed = $this->db->transaction(function () use ($owner, $decision, $lifecycle, $regular, $seen): bool {
+            $updated = $this->db->query(
+                "UPDATE promotion_products SET original_price=?, promo_price=?, previous_sale_price=NULL,
+                    prior_price_known=1 WHERE store_hash=? AND id=? AND promotion_id=?
+                    AND prior_price_known=0 AND promo_price IS NULL",
+                [$regular, $seen, $this->store, $owner['id'], $owner['promotion_id']]
+            )->rowCount();
+            if ($updated !== 1) {
+                return false;
+            }
+            if (($decision['decision'] ?? '') === 'open') {
+                $resolved = $this->db->query(
+                    "UPDATE price_conflicts SET decision='resolved', expected_price=?, updated_at=NOW()
+                     WHERE store_hash=? AND product_id=? AND variant_key=? AND promotion_id=? AND lifecycle=?
+                       AND decision='open' AND expected_price IS NULL AND observed_price <=> ?",
+                    [$seen, $this->store, $owner['product_id'], (int)($owner['variant_id'] ?? 0),
+                        $owner['promotion_id'], $lifecycle, $seen]
+                )->rowCount();
+                if ($resolved !== 1) {
+                    throw new \RuntimeException('Legacy price conflict changed during snapshot recovery');
+                }
+            }
+            return true;
+        });
+        if (!$changed) {
+            return null;
+        }
+        $owner['original_price'] = $regular;
+        $owner['promo_price'] = $seen;
+        $owner['previous_sale_price'] = null;
+        $owner['prior_price_known'] = 1;
+        return $owner;
     }
 
     public function confirmed(array $item): void {

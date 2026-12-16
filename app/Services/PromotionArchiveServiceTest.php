@@ -167,6 +167,28 @@ class PromotionArchiveServiceTest extends TestCase {
         $this->assertSame(0, $db->archives[1]['product_count']);
         $this->assertSame('partial', $db->archives[1]['backfill_status']);
     }
+
+    public function testCleanupCompletionUsesBoundStoreAndPromotionWithoutComparingCollations(): void {
+        $db = new PromotionArchiveServiceFakeDb();
+        $db->archives[1] = [
+            'id' => 1, 'store_hash' => 'store_123', 'promotion_id' => 7,
+            'cleanup_completed_at' => null,
+        ];
+        $db->currentItems[7] = [['store_hash' => 'store_123', 'promotion_id' => 7]];
+        $service = new PromotionArchiveService($db, 'store_123');
+
+        $service->markCleanupCompleted(7, '2026-06-09 12:00:00');
+        $this->assertNull($db->archives[1]['cleanup_completed_at']);
+
+        $query = end($db->queries);
+        $this->assertStringContainsString('pp.store_hash = ? AND pp.promotion_id = ?', $query['sql']);
+        $this->assertStringNotContainsString('pp.store_hash = promotion_archives.store_hash', $query['sql']);
+        $this->assertSame(['2026-06-09 12:00:00', 'store_123', 1, 'store_123', 7], $query['params']);
+
+        unset($db->currentItems[7]);
+        $service->markCleanupCompleted(7, '2026-06-09 12:00:00');
+        $this->assertSame('2026-06-09 12:00:00', $db->archives[1]['cleanup_completed_at']);
+    }
 }
 
 class PromotionArchiveServiceFakeDb {
@@ -234,7 +256,12 @@ class PromotionArchiveServiceFakeDb {
 
         if (strpos($normalizedSql, 'UPDATE promotion_archives SET cleanup_completed_at') === 0) {
             $id = (int)$params[2];
-            $this->archives[$id]['cleanup_completed_at'] = $this->archives[$id]['cleanup_completed_at'] ?? $params[0];
+            if ($this->archives[$id]['store_hash'] === $params[1]
+                && $params[1] === $params[3]
+                && $this->archives[$id]['promotion_id'] === (int)$params[4]
+                && empty($this->currentItems[(int)$params[4]])) {
+                $this->archives[$id]['cleanup_completed_at'] = $this->archives[$id]['cleanup_completed_at'] ?? $params[0];
+            }
             return true;
         }
 

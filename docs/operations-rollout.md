@@ -1,5 +1,30 @@
 # Uvođenje izmjena i održavanje Promore
 
+## Kolacija arhive i postojeći zapisi cijena
+
+Migracija `202612160001_archive_store_hash_collation` usklađuje kolaciju
+`promotion_archives.store_hash` i `promotion_product_history.store_hash` sa
+`promotion_products.store_hash`. Upit za
+završetak čišćenja promocije koristi parametre za prodavnicu i promociju, pa
+ne poredi tekstualne kolone različitih kolacija. Migracija se izvršava kroz
+postojeći `php bin/migrate.php --up`; nije dio cron posla.
+
+Za stare redove bez snimka cijena, worker oporavlja snimak samo kada postoji
+tačno jedan otvoren istorijski red za isti proizvod, varijantu i promociju;
+vrijeme primjene se poklapa, arhivirana promotivna i redovna cijena odgovaraju
+trenutnim BigCommerce vrijednostima, a posljednja efektivna cijena prije
+promocije odgovara arhiviranoj redovnoj cijeni. Tada je vraćanje na redovnu
+cijenu provjerljivo, a postojeći automatski konflikt se zatvara. Nerazjašnjeni
+redovi ostaju otvoreni konflikti i posao se bilježi kao djelimičan. Ne treba
+masovno postaviti prethodnu cijenu na `NULL`.
+
+Prije primjene na produkciji pregledati `Logs → Price conflicts` i potvrditi
+da cijene u arhivi za pogođene promocije predstavljaju stanje prije primjene.
+Kod novih promocija snimak prethodne prodajne cijene nastaje pri prvom
+uspješnom upisu i ne zavisi od naknadnog oporavka iz arhive. Novi cjenovni
+upis se odbija prije BigCommerce poziva ako kandidat nema podatke potrebne
+za potpun snimak vlasništva.
+
 ## Priprema instalacije
 
 1. Zaustaviti stari scheduler i worker i sačekati kraj aktivnih procesa. Sačuvati bazu i popis cron zadataka. Na kopiji iste baze provjeriti rokove promocija, aktivna vlasništva i tip vremenske kolone u tabeli webhook događaja. Migracija pretvara DATE u DATETIME. Za već izgubljene sate operator mora provjeriti originalni raspored.

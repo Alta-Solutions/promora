@@ -77,6 +77,10 @@ One row owns a store, product and variant. Migration 202611230004 maps a parent
 to variant key zero in a generated column and enforces uniqueness on that key.
 The price snapshot includes the last applied price and the previous sale price.
 The prior_price_known flag distinguishes a verified empty sale price from a missing legacy snapshot.
+For legacy rows with no snapshot, price ownership can recover from the open
+`promotion_product_history` interval only when its archived regular and sale
+prices match the current BigCommerce values and the pre-application effective
+price history matches the regular price. Ambiguous rows remain conflicts.
 
 Lifecycle fields:
 
