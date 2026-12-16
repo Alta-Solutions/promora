@@ -811,9 +811,9 @@ class BigCommerceAPI {
     }
 
     public function getPromotionCategory(int $categoryId): ?array {
-        $response = $this->request('GET', "catalog/trees/categories?id:in={$categoryId}&limit=1");
+        $response = $this->request('GET', "catalog/trees/categories?category_id:in={$categoryId}&limit=1");
         foreach ($response['body']['data'] ?? [] as $category) {
-            if ((int)($category['id'] ?? 0) === $categoryId) {
+            if ((int)($category['category_id'] ?? 0) === $categoryId) {
                 return $category;
             }
         }

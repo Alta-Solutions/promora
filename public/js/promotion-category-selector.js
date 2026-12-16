@@ -10,12 +10,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let categories = [];
     try { categories = JSON.parse(data.textContent) || []; } catch (_) { categories = []; }
-    const byId = new Map(categories.map(category => [Number(category.id), category]));
+    categories = categories.filter(category => Number.isSafeInteger(Number(category.category_id))
+        && Number(category.category_id) > 0);
+    const byId = new Map(categories.map(category => [Number(category.category_id), category]));
     const children = new Map();
     const roots = [];
     for (const category of categories) {
         const parent = Number(category.parent_id || 0);
-        const id = Number(category.id);
+        const id = Number(category.category_id);
         if (parent && parent !== id && byId.has(parent)) {
             if (!children.has(parent)) children.set(parent, []);
             children.get(parent).push(category);
@@ -31,19 +33,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const expanded = new Set();
     let current = byId.get(Number(selected.value));
     const seenAncestors = new Set();
-    while (current && !seenAncestors.has(Number(current.id))) {
-        seenAncestors.add(Number(current.id));
+    while (current && !seenAncestors.has(Number(current.category_id))) {
+        seenAncestors.add(Number(current.category_id));
         const parent = byId.get(Number(current.parent_id));
-        if (parent) expanded.add(Number(parent.id));
+        if (parent) expanded.add(Number(parent.category_id));
         current = parent;
     }
 
     function pathFor(category) {
         const names = [];
         const seen = new Set();
-        while (category && !seen.has(Number(category.id))) {
-            seen.add(Number(category.id));
-            names.unshift(String(category.name || category.id));
+        while (category && !seen.has(Number(category.category_id))) {
+            seen.add(Number(category.category_id));
+            names.unshift(String(category.name || category.category_id));
             category = byId.get(Number(category.parent_id));
         }
         return names.join(' / ');
@@ -63,9 +65,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (pathFor(category).toLocaleLowerCase().includes(query)) {
                     let item = category;
                     const seen = new Set();
-                    while (item && !seen.has(Number(item.id))) {
-                        matching.add(Number(item.id));
-                        seen.add(Number(item.id));
+                    while (item && !seen.has(Number(item.category_id))) {
+                        matching.add(Number(item.category_id));
+                        seen.add(Number(item.category_id));
                         item = byId.get(Number(item.parent_id));
                     }
                 }
@@ -73,7 +75,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         tree.replaceChildren();
         const append = (category, depth, visited) => {
-            const id = Number(category.id);
+            const id = Number(category.category_id);
             if (visited.has(id) || (query && !matching.has(id))) return;
             const nextVisited = new Set(visited);
             nextVisited.add(id);

@@ -75,6 +75,20 @@ class PromotionControllerSubmissionTokenTest extends TestCase {
         ], $this->invokePrivate($controller, 'getSubmittedFilters'));
     }
 
+    public function testSelectedCategoryTakesPrecedenceOverHiddenCategoryField(): void {
+        $controller = $this->createController();
+        $_POST = [
+            'category_assignment_enabled' => '1',
+            'promotion_category_choice' => '55',
+            'promotion_category_id' => '',
+        ];
+
+        $formData = $this->invokePrivate($controller, 'getFormData');
+
+        $this->assertSame(1, $formData['category_assignment_enabled']);
+        $this->assertSame('55', $formData['promotion_category_id']);
+    }
+
     private function createController(): PromotionController {
         $reflection = new ReflectionClass(PromotionController::class);
         return $reflection->newInstanceWithoutConstructor();

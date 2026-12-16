@@ -353,7 +353,7 @@ class PromotionController {
             'color' => $_POST['color'] ?? '#3b82f6',
             'description' => $_POST['description'] ?? '',
             'category_assignment_enabled' => isset($_POST['category_assignment_enabled']) ? 1 : 0,
-            'promotion_category_id' => $_POST['promotion_category_id'] ?? null,
+            'promotion_category_id' => $_POST['promotion_category_choice'] ?? $_POST['promotion_category_id'] ?? null,
         ];
     }
 
