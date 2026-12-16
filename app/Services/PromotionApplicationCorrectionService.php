@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Models\Database;
+use App\Support\StorePriceTarget;
 
 class PromotionApplicationCorrectionService {
     private const OPERATION_VOID = 'void_promotion_application';
@@ -53,6 +54,16 @@ class PromotionApplicationCorrectionService {
         }
 
         $match = $matches[0];
+        $familyScope = StorePriceTarget::load($this->db, $storeHash) === StorePriceTarget::PARENT;
+        if ($familyScope && $this->normalizeVariantId($match['variant_id'] ?? null) !== null) {
+            $parent = $this->db->fetchOne('SELECT id, product_id, variant_id, type, name, sku, price, sale_price, cached_at
+                FROM products_cache WHERE store_hash=? AND product_id=? AND variant_id IS NULL LIMIT 1',
+                [$storeHash, (int)$match['product_id']]);
+            if (!$parent) {
+                return ['status' => 'not_found', 'message' => 'Parent product is missing from the cache.', 'matches' => $matches];
+            }
+            $match = $parent;
+        }
         $activeRow = $this->fetchActivePromotionRow(
             $storeHash,
             (int)$match['product_id'],
@@ -79,7 +90,8 @@ class PromotionApplicationCorrectionService {
 
         return [
             'status' => 'ready',
-            'message' => 'Correction preview is ready.',
+            'message' => $familyScope ? 'Correction applies to the entire product family.' : 'Correction preview is ready.',
+            'scope' => $familyScope ? 'product_family' : 'item',
             'product' => $match,
             'active_promotion' => $activeRow,
             'history_rows' => $historyRows,
@@ -342,27 +354,42 @@ class PromotionApplicationCorrectionService {
             ->sub(new \DateInterval('PT' . self::HISTORY_MATCH_TOLERANCE_SECONDS . 'S'))
             ->format('Y-m-d H:i:s');
 
-        return $this->db->fetchAll(
-            "SELECT id, product_id, variant_id, price, currency, recorded_at
+        $familyScope = $this->normalizeVariantId($activeRow['variant_id'] ?? null) === null
+            && StorePriceTarget::load($this->db, $storeHash) === StorePriceTarget::PARENT;
+        $variantClause = $familyScope ? '1=1' : 'variant_id <=> ?';
+        $params = [$storeHash, (int)$activeRow['product_id']];
+        if (!$familyScope) {
+            $params[] = $this->normalizeVariantId($activeRow['variant_id'] ?? null);
+        }
+        array_push($params, $currency, $promoPrice, $thresholdAt);
+
+        $rows = $this->db->fetchAll(
+            "SELECT id, product_id, variant_id, price, currency, recorded_at,
+                parent_promotion_id, parent_promotion_started_at
              FROM product_price_history
              WHERE store_hash = ?
                AND product_id = ?
-               AND variant_id <=> ?
+               AND $variantClause
                AND currency = ?
                AND ignored_at IS NULL
                AND ROUND(price, 4) = ROUND(?, 4)
                AND recorded_at >= ?
                AND recorded_at <= NOW()
              ORDER BY recorded_at ASC, id ASC",
-            [
-                $storeHash,
-                (int)$activeRow['product_id'],
-                $this->normalizeVariantId($activeRow['variant_id'] ?? null),
-                $currency,
-                $promoPrice,
-                $thresholdAt,
-            ]
+            $params
         );
+        if (!$familyScope) return $rows;
+        $matched = [];
+        foreach ($rows as $row) {
+            if ($row['parent_promotion_id'] === null || $row['parent_promotion_started_at'] === null) {
+                throw new \RuntimeException('Historical parent price records require manual review before correction.');
+            }
+            if ((int)$row['parent_promotion_id'] === (int)$activeRow['promotion_id']
+                && $row['parent_promotion_started_at'] === $activeRow['first_applied_at']) {
+                $matched[] = $row;
+            }
+        }
+        return $matched;
     }
 
     private function insertPendingCorrection(

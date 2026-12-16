@@ -117,6 +117,9 @@ $statusLabel = static function ($status): string {
                 $reconcile = $preview['reconcile_preview'] ?? [];
                 $replacement = $reconcile['replacement_promotion'] ?? null;
             ?>
+            <?php if (($preview['scope'] ?? '') === 'product_family'): ?>
+                <p class="promotion-filter-scope-warning" role="status"><?= trans_e('application_corrections.parent_scope_warning') ?></p>
+            <?php endif; ?>
             <div class="archive-summary">
                 <div class="archive-summary-item">
                     <span><?= trans_e('application_corrections.sku') ?></span>

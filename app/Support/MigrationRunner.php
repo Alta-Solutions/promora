@@ -226,6 +226,20 @@ class MigrationRunner {
                     PRIMARY KEY (store_hash,product_id,category_id)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
             },
+            '202612150002_parent_promotion_pricing' => function (): void {
+                $this->addColumn('products_cache', 'price_inherited', 'TINYINT(1) NULL');
+            },
+            '202612160001_parent_pricing_provenance' => function (): void {
+                $this->addColumn('products_cache', 'variant_roster_verified', 'TINYINT(1) NOT NULL DEFAULT 1');
+                $this->addColumn('product_price_history', 'parent_promotion_id', 'INT NULL');
+                $this->addColumn('product_price_history', 'parent_promotion_started_at', 'DATETIME NULL');
+                $this->db->query("CREATE TABLE IF NOT EXISTS promotion_inherited_variants (
+                    store_hash VARCHAR(255) NOT NULL, promotion_id INT NOT NULL,
+                    product_id INT UNSIGNED NOT NULL, variant_id INT UNSIGNED NOT NULL,
+                    first_applied_at DATETIME NOT NULL,
+                    PRIMARY KEY (store_hash,promotion_id,product_id,variant_id,first_applied_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+            },
         ];
     }
 

@@ -98,6 +98,10 @@ category index. They also exercise preview pagination across equivalent formats
 and verify that saving a legacy promotion as a group schedules sync only when the
 rules change. Run those cases with the same MariaDB fixture.
 
+Parent promotion pricing cases in `OperationsMariaDbTest.php` verify family-wide
+filter selection and exclusions, variant override and cost guards, and inherited
+variant history after parent sale price writes.
+
 ```powershell
 vendor\bin\phpunit.bat app\Services\OperationsMariaDbTest.php --filter 'GroupedFilters|LegacyConversion'
 node --check public/js/promotion-filter-editor.js

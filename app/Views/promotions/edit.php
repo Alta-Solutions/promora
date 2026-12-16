@@ -227,6 +227,9 @@ $omnibusCorrectionReason = $omnibusCorrectionReason ?? '';
                 <p id="promotion-preview-scope-warning" class="promotion-filter-scope-warning" role="status" hidden>
                     <?= trans_e('promotions.filters.full_catalog_warning') ?>
                 </p>
+                <?php if (($settings['promotion_price_target'] ?? 'variants') === 'parent'): ?>
+                    <p class="promotion-filter-scope-warning" role="status"><?= trans_e('settings.price_target_preview_help') ?></p>
+                <?php endif; ?>
                 <p id="preview-error" class="promotion-preview-error" role="status" hidden></p>
 
                 <div class="promotion-preview-table-wrap">

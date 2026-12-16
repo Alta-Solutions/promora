@@ -2,6 +2,7 @@
 namespace App\Services;
 
 use App\Models\Database;
+use App\Support\StorePriceTarget;
 
 class ProductCacheService {
     private $db;
@@ -12,6 +13,7 @@ class ProductCacheService {
     private $taxRatesLoaded = false;
     private ?ProductCategoryIndex $categoryIndex = null;
     private $productsCacheHasVariantSortId = null;
+    private ?string $promotionPriceTarget = null;
     
     // Konstanta za veličinu batch-a. MySQL obično odlično rukuje sa 1000-5000.
     private const DB_BATCH_SIZE = 100;
@@ -50,13 +52,13 @@ class ProductCacheService {
         }
 
         $sqlTemplate = "INSERT INTO products_cache 
-            (id, store_hash, product_id, variant_id, type, name, sku, price, sale_price, cost_price, retail_price, tax_class_id, tax_rate, weight,
+            (id, store_hash, product_id, variant_id, type, name, sku, price, sale_price, price_inherited, cost_price, retail_price, tax_class_id, tax_rate, weight,
              inventory_level, inventory_warning_level, brand_id, brand_name, 
              categories, is_visible, is_featured, availability, `condition`, 
              option_values, date_created, date_modified, custom_fields, images, cached_at)
              VALUES ";
              
-        $rowPlaceholders = '(' . implode(',',array_fill(0,29,'?')) . ')';
+        $rowPlaceholders = '(' . implode(',',array_fill(0,30,'?')) . ')';
         $params = [];
         $now = date('Y-m-d H:i:s');
         
@@ -68,8 +70,11 @@ class ProductCacheService {
         $pricesToLog = [];
         $initialPricesToSeed = [];
         $taxRatesByClass = $this->getStoreTaxRatesByClass();
+        $parentPricing = $this->usesParentPromotionPricing();
         
         foreach ($products as $product) {
+            $parentProvenance = $parentPricing && (float)($product['sale_price'] ?? 0) > 0
+                ? $this->parentPromotionProvenance((int)$product['id'], $product['sale_price']) : [];
             // --- 1. Keširanje osnovnog proizvoda ---
             $compositeId = $this->generateCompositeId($product['id'], null);
             $taxClassId = $this->normalizeTaxClassId($product['tax_class_id'] ?? null);
@@ -87,6 +92,7 @@ class ProductCacheService {
                 $product['sku'] ?? null,
                 $product['price'] ?? null,
                 $product['sale_price'] ?? null,
+                null,
                 $product['cost_price'] ?? null,
                 $product['retail_price'] ?? null,
                 $taxClassId,
@@ -129,7 +135,7 @@ class ProductCacheService {
                     'variant_id' => null,
                     'price' => $effectiveProductPrice,
                     'currency' => $storeConfig['currency'] ?? 'USD'
-                ];
+                ] + $parentProvenance;
             }
 
             // --- 2. Keširanje varijanti (ako postoje) ---
@@ -148,7 +154,10 @@ class ProductCacheService {
                         
                         // Varijanta može imati svoju cenu, ili nasleđuje cenu od osnovnog proizvoda
                         $variantPrice = $variant['price'] ?? $product['price'];
-                        $effectiveVariantPrice = $this->getEffectivePrice($variantPrice, $variant['sale_price'] ?? null);
+                        $inheritedSalePrice = !isset($variant['price']) && empty($variant['sale_price'])
+                            ? ($product['sale_price'] ?? null) : null;
+                        $effectiveVariantPrice = $this->getEffectivePrice($variantPrice,
+                            $inheritedSalePrice ?? ($variant['sale_price'] ?? null));
 
                         // Konstrukcija imena varijante, npr. "Majica (Boja: Plava, Veličina: L)"
                         $variantName = $product['name'];
@@ -172,6 +181,7 @@ class ProductCacheService {
                             $variant['sku'] ?? null,
                             $variantPrice,
                             $variant['sale_price'] ?? null,
+                            !isset($variant['price']) ? 1 : 0,
                             $variant['cost_price'] ?? null,
                             $variant['retail_price'] ?? null,
                             $taxClassId,
@@ -197,7 +207,8 @@ class ProductCacheService {
 
                         // Priprema cene varijante za grupno logovanje
                         if ($storeConfig && $storeConfig['enable_omnibus'] && $effectiveVariantPrice !== null && $effectiveVariantPrice > 0) {
-                            $initialVariantPrice = $this->getInitialHistoryPrice($variantPrice, $variant['sale_price'] ?? null);
+                            $initialVariantPrice = $this->getInitialHistoryPrice($variantPrice,
+                                $inheritedSalePrice ?? ($variant['sale_price'] ?? null));
                             if ($initialVariantPrice !== null && $initialVariantPrice > 0) {
                                 $initialPricesToSeed[] = [
                                     'product_id' => (int)$product['id'],
@@ -213,21 +224,22 @@ class ProductCacheService {
                                 'variant_id' => (int)$variant['id'],
                                 'price' => $effectiveVariantPrice,
                                 'currency' => $storeConfig['currency'] ?? 'USD'
-                            ];
+                                ] + ($inheritedSalePrice !== null ? $parentProvenance : []);
                         }
                     }
                 }
             }
         }
 
-        foreach (array_chunk($params, 250 * 29) as $chunk) {
-            $rows = intdiv(count($chunk), 29);
+        foreach (array_chunk($params, 250 * 30) as $chunk) {
+            $rows = intdiv(count($chunk), 30);
             $sql = $sqlTemplate . implode(', ', array_fill(0, $rows, $rowPlaceholders)) . "
              ON DUPLICATE KEY UPDATE
              name = VALUES(name),
              sku = VALUES(sku),
              price = VALUES(price),
              sale_price = VALUES(sale_price),
+             price_inherited = VALUES(price_inherited),
              cost_price = VALUES(cost_price),
              retail_price = VALUES(retail_price),
              tax_class_id = VALUES(tax_class_id),
@@ -249,7 +261,7 @@ class ProductCacheService {
              images = VALUES(images),
              cached_at = NOW()";
             if ($this->categoryIndex && $this->categoryIndex->available()) {
-                $cacheIds = array_column(array_chunk($chunk, 29), 0);
+                $cacheIds = array_column(array_chunk($chunk, 30), 0);
                 $this->db->transaction(function () use ($sql, $chunk, $cacheIds): void {
                     $this->db->query($sql, $chunk);
                     $this->categoryIndex->refreshRows($cacheIds);
@@ -307,6 +319,10 @@ class ProductCacheService {
         if ($suspect) {
             $queue = $this->verificationQueue ??= new QueueService($this->storeHash);
             foreach (array_keys($suspect) as $id) {
+                if ($this->usesParentPromotionPricing()) {
+                    $this->db->query('UPDATE products_cache SET variant_roster_verified=0
+                        WHERE store_hash=? AND product_id=? AND variant_id IS NULL', [$this->storeHash, $id]);
+                }
                 $queue->queueVariantVerification($id);
             }
         }
@@ -320,12 +336,20 @@ class ProductCacheService {
              UNION SELECT variant_id FROM promotion_products WHERE store_hash = ? AND product_id = ? AND variant_id IS NOT NULL",
             array_merge($scope, $scope)
         );
-        if (!$local) {
+        if (!$local && !$this->usesParentPromotionPricing()) {
             return 0;
         }
         $remoteIds = $this->api->getCompleteVariantIds($productId);
-        $missing = array_diff(array_column($local, 'variant_id'), $remoteIds);
+        $localIds = array_map('intval', array_column($local, 'variant_id'));
+        if ($this->usesParentPromotionPricing() && array_diff($remoteIds, $localIds)) {
+            throw new \RuntimeException("Missing cached variants for product {$productId}");
+        }
+        $missing = array_diff($localIds, $remoteIds);
         if (!$missing) {
+            if ($this->usesParentPromotionPricing()) {
+                $this->db->query('UPDATE products_cache SET variant_roster_verified=1
+                    WHERE store_hash=? AND product_id=? AND variant_id IS NULL', [$this->storeHash, $productId]);
+            }
             return 0;
         }
 
@@ -358,6 +382,10 @@ class ProductCacheService {
             }
             foreach (array_keys($affectedPromotions) as $promotionId) {
                 $archive->markCleanupCompleted($promotionId);
+            }
+            if ($this->usesParentPromotionPricing()) {
+                $this->db->query('UPDATE products_cache SET variant_roster_verified=1
+                    WHERE store_hash=? AND product_id=? AND variant_id IS NULL', [$this->storeHash, $productId]);
             }
             // Verification only reads the catalog. Schedule field cleanup atomically with the last removal.
             if ($affectedPromotions) {
@@ -450,6 +478,9 @@ class ProductCacheService {
                 'price' => $effectivePrice,
                 'currency' => $storeConfig['currency'] ?? 'USD',
             ];
+            if (($update['variant_id'] ?? null) === null && $this->usesParentPromotionPricing()) {
+                $logRow += $this->parentPromotionProvenance((int)$update['product_id'], $update['sale_price'] ?? null);
+            }
 
             $observedAt = $this->normalizeObservedAt($update['recorded_at'] ?? ($update['observed_at'] ?? null));
             if ($observedAt !== null) {
@@ -457,6 +488,39 @@ class ProductCacheService {
             }
 
             $pricesToLog[] = $logRow;
+        }
+
+        if ($this->usesParentPromotionPricing()) {
+            foreach ($updates as $update) {
+                if (($update['variant_id'] ?? null) !== null) continue;
+                $variants = $this->db->fetchAll('SELECT variant_id, price FROM products_cache
+                    WHERE store_hash=? AND product_id=? AND variant_id IS NOT NULL
+                    AND price_inherited=1 AND (sale_price IS NULL OR sale_price<=0)',
+                    [$this->storeHash, (int)$update['product_id']]);
+                $provenance = $this->parentPromotionProvenance((int)$update['product_id'], $update['sale_price'] ?? null);
+                $observedAt = $this->normalizeObservedAt($update['recorded_at'] ?? ($update['observed_at'] ?? null));
+                if ($observedAt !== null) {
+                    $this->db->query('UPDATE products_cache SET cached_at=? WHERE store_hash=? AND product_id=?
+                        AND variant_id IS NOT NULL AND price_inherited=1 AND (sale_price IS NULL OR sale_price<=0)',
+                        [$observedAt, $this->storeHash, (int)$update['product_id']]);
+                } else {
+                    $this->db->query('UPDATE products_cache SET cached_at=NOW() WHERE store_hash=? AND product_id=?
+                        AND variant_id IS NOT NULL AND price_inherited=1 AND (sale_price IS NULL OR sale_price<=0)',
+                        [$this->storeHash, (int)$update['product_id']]);
+                }
+                foreach ($variants as $variant) {
+                    $price = $this->getEffectivePrice($variant['price'], $update['sale_price'] ?? null);
+                    if ($price === null || $price <= 0) continue;
+                    $log = [
+                        'product_id' => (int)$update['product_id'],
+                        'variant_id' => (int)$variant['variant_id'],
+                        'price' => $price,
+                        'currency' => $storeConfig['currency'] ?? 'USD',
+                    ] + $provenance;
+                    if ($observedAt !== null) $log['recorded_at'] = $observedAt;
+                    $pricesToLog[] = $log;
+                }
+            }
         }
 
         if (!empty($pricesToLog)) {
@@ -470,6 +534,23 @@ class ProductCacheService {
     // --------------------------------------------------------------------------------------------------
 
     public function getProductsByFilters($filters = [], $limit = null, $offset = 0, array $options = []) {
+        if ($this->usesParentPromotionPricing()) {
+            $params = [];
+            $sql = 'SELECT parent.* FROM products_cache parent WHERE ' . $this->buildParentPromotionPredicate(
+                $filters, (string)($options['search'] ?? ''), $params
+            );
+            $cursor = $this->normalizeCursor($options['cursor'] ?? null);
+            if ($cursor !== null) {
+                $sql .= ' AND parent.product_id > ?';
+                $params[] = $cursor['product_id'];
+            }
+            $sql .= ' ORDER BY parent.product_id ASC';
+            if ($limit !== null) {
+                $sql .= ' LIMIT ' . (int)$limit;
+                if ($offset > 0 && $cursor === null) $sql .= ' OFFSET ' . (int)$offset;
+            }
+            return $this->db->fetchAll($sql, $params);
+        }
         $sql = "SELECT pc.* FROM products_cache pc WHERE pc.store_hash = ?";
         $params = [$this->storeHash];
 
@@ -533,6 +614,25 @@ class ProductCacheService {
     }
 
     public function getFilterStats($filters = []): array {
+        if ($this->usesParentPromotionPricing()) {
+            $params = [];
+            $where = $this->buildParentPromotionPredicate($filters, '', $params);
+            $row = $this->db->fetchOne("SELECT COUNT(*) AS total_products,
+                COALESCE(SUM(parent.inventory_level),0) AS total_inventory,
+                COALESCE(SUM(parent.price),0) AS total_value,
+                COALESCE(AVG(parent.price),0) AS average_price,
+                SUM(CASE WHEN parent.is_visible=1 THEN 1 ELSE 0 END) AS visible_products,
+                SUM(CASE WHEN parent.is_featured=1 THEN 1 ELSE 0 END) AS featured_products
+                FROM products_cache parent WHERE $where", $params) ?: [];
+            return [
+                'total_products' => (int)($row['total_products'] ?? 0),
+                'total_inventory' => (int)($row['total_inventory'] ?? 0),
+                'total_value' => round((float)($row['total_value'] ?? 0), 2),
+                'average_price' => round((float)($row['average_price'] ?? 0), 2),
+                'visible_products' => (int)($row['visible_products'] ?? 0),
+                'featured_products' => (int)($row['featured_products'] ?? 0),
+            ];
+        }
         $filters = PromotionFilters::from($filters);
         $forceIndex = $filters->groups() === [] && $filters->exclusions() === []
             ? " FORCE INDEX (idx_store_filter_stats)"
@@ -938,6 +1038,12 @@ class ProductCacheService {
     }
 
     public function countProductsByFilters($filters = [], array $options = []) {
+        if ($this->usesParentPromotionPricing()) {
+            $params = [];
+            $where = $this->buildParentPromotionPredicate($filters, (string)($options['search'] ?? ''), $params);
+            $row = $this->db->fetchOne("SELECT COUNT(*) AS total FROM products_cache parent WHERE $where", $params);
+            return (int)($row['total'] ?? 0);
+        }
         $sql = "SELECT COUNT(*) as total FROM products_cache pc WHERE pc.store_hash = ?";
         $params = [$this->storeHash];
         
@@ -946,6 +1052,68 @@ class ProductCacheService {
 
         $result = $this->db->fetchOne($sql, $params);
         return (int)$result['total'];
+    }
+
+    public function parentMatchesFilters(int $productId, $filters): bool {
+        return in_array($productId, $this->matchingParentIds($filters, [$productId]), true);
+    }
+
+    public function matchingParentIds($filters, array $productIds): array {
+        $productIds = array_values(array_unique(array_filter(array_map('intval', $productIds),
+            static fn(int $id): bool => $id > 0)));
+        if ($productIds === []) return [];
+        $params = [];
+        $where = $this->buildParentPromotionPredicate($filters, '', $params);
+        $marks = implode(',', array_fill(0, count($productIds), '?'));
+        $rows = $this->db->fetchAll("SELECT parent.product_id FROM products_cache parent WHERE $where
+            AND parent.product_id IN ($marks)", [...$params, ...$productIds]);
+        return array_map('intval', array_column($rows, 'product_id'));
+    }
+
+    private function usesParentPromotionPricing(): bool {
+        return ($this->promotionPriceTarget ??= StorePriceTarget::load($this->db, $this->storeHash)) === StorePriceTarget::PARENT;
+    }
+
+    private function parentPromotionProvenance(int $productId, $salePrice): array {
+        if (!is_numeric($salePrice) || (float)$salePrice <= 0) return [];
+        $owner = $this->db->fetchOne('SELECT promotion_id, promo_price, first_applied_at
+            FROM promotion_products WHERE store_hash=? AND product_id=? AND variant_id IS NULL',
+            [$this->storeHash, $productId]);
+        if (!$owner || round((float)$owner['promo_price'], 4) !== round((float)$salePrice, 4)) return [];
+        return ['parent_promotion_id' => (int)$owner['promotion_id'],
+            'parent_promotion_started_at' => $owner['first_applied_at']];
+    }
+
+    private function buildParentPromotionPredicate($filters, string $search, array &$params): string {
+        $filters = PromotionFilters::from($filters);
+        $params[] = $this->storeHash;
+        $sql = 'parent.store_hash=? AND parent.variant_id IS NULL AND parent.variant_roster_verified=1';
+        $include = '';
+        foreach ($filters->groups() as $group) {
+            $predicates = [];
+            foreach ($group['rules'] as $rule) {
+                $predicates[] = $this->buildFilterPredicate($rule['type'], $rule['value'], $params);
+            }
+            $include .= ' AND (' . implode($group['operator'] === 'any' ? ' OR ' : ' AND ', $predicates) . ')';
+        }
+        $sql .= ' AND EXISTS (SELECT 1 FROM products_cache pc WHERE pc.store_hash=parent.store_hash
+            AND pc.product_id=parent.product_id' . $include . ')';
+        if (trim($search) !== '') {
+            $term = '%' . trim($this->normalizeEscapedUnicodeString($search)) . '%';
+            array_push($params, $term, $term, $term, $term);
+            $sql .= ' AND (parent.name LIKE ? OR parent.sku LIKE ? OR EXISTS (
+                SELECT 1 FROM products_cache searched WHERE searched.store_hash=parent.store_hash
+                AND searched.product_id=parent.product_id AND (searched.name LIKE ? OR searched.sku LIKE ?)))';
+        }
+        if ($filters->exclusions() !== []) {
+            $excluded = [];
+            foreach ($filters->exclusions() as $type => $value) {
+                $excluded[] = $this->buildFilterPredicate($type, $value, $params);
+            }
+            $sql .= ' AND NOT EXISTS (SELECT 1 FROM products_cache pc WHERE pc.store_hash=parent.store_hash
+                AND pc.product_id=parent.product_id AND (' . implode(' OR ', $excluded) . '))';
+        }
+        return $sql;
     }
 
     private function buildFilterQuery($filters, array &$params): string {

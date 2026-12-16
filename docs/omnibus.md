@@ -27,6 +27,16 @@ History is stored in `product_price_history`:
 Parent product rows use `variant_id IS NULL`. Variant rows use the BigCommerce
 variant ID.
 
+For stores using parent promotion pricing, an inheriting variant takes the
+parent sale price as its effective price. Parent price writes log that effective
+price in each inheriting variant's history without storing a variant sale price.
+The promotion must pass Omnibus validation for every variant in the family.
+Previously validated variants are tracked for each parent promotion lifecycle.
+New variants must pass their own validation. Parent promotion price history
+records its promotion and lifecycle so correction can select those rows even
+after the current inheritance setting changes. Older untagged rows require
+manual review before correction.
+
 ## Effective Price
 
 For current price logging:

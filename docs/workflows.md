@@ -113,6 +113,18 @@ The sync flow calculates best promotion candidates, updates BigCommerce prices
 and custom fields, updates `products_cache`, logs effective price changes, and
 records rows in `promotion_products`.
 
+`bigcommerce_stores.settings.promotion_price_target` selects `variants` by
+default or `parent`. In parent mode a filter match on any variant selects the
+whole product, and an exclusion on any variant excludes the whole product.
+Preview and sync use one parent cache row and one parent price ownership row.
+Products with a variant base or sale price override are skipped. Successful
+parent writes log the inherited effective price for each eligible variant;
+Omnibus validation and published reference prices remain variant-specific.
+When the catalog reports a missing variant, the parent is withheld from new
+selection until full variant verification succeeds. That job then schedules
+product reconciliation. A change of price target waits for active Omnibus jobs
+and queues a fresh full Omnibus sync atomically with the setting update.
+
 Promotions can optionally assign their applied parent products to one existing
 category. The selector is a searchable category tree and stores one category ID.
 The `category_reconcile` worker job derives desired assignments from current
@@ -171,6 +183,8 @@ current effective prices when Omnibus is enabled.
 
 `updatePriceCacheDirectly()` updates local cache after app-originated price
 writes so the app does not need read-after-write API calls.
+The cache retains raw variant sale prices; in parent pricing mode the effective
+variant price inherits the parent sale price when the variant has no override.
 
 ## Omnibus Sync
 
