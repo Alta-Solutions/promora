@@ -190,13 +190,21 @@ final class PriceOwnershipService {
             return null;
         }
 
+        $store = $this->db->fetchOne(
+            'SELECT currency FROM bigcommerce_stores WHERE store_hash=?',
+            [$this->store]
+        );
+        $currency = trim((string)($store['currency'] ?? ''));
+        if ($currency === '') {
+            return null;
+        }
         $prior = $this->db->fetchOne(
             "SELECT price FROM product_price_history
              WHERE store_hash=? AND product_id=? AND variant_id <=> ?
-               AND currency=(SELECT currency FROM bigcommerce_stores WHERE store_hash=?)
+               AND currency=?
                AND recorded_at < ? AND ignored_at IS NULL
              ORDER BY recorded_at DESC, id DESC LIMIT 1",
-            [$this->store, $owner['product_id'], $owner['variant_id'] ?? null, $this->store, $owner['first_applied_at']]
+            [$this->store, $owner['product_id'], $owner['variant_id'] ?? null, $currency, $owner['first_applied_at']]
         );
         if (self::price($prior['price'] ?? null) !== $regular) {
             return null;

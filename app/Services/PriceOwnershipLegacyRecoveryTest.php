@@ -19,6 +19,11 @@ class PriceOwnershipLegacyRecoveryTest extends TestCase {
         $this->assertSame(1, $db->owner['prior_price_known']);
         $this->assertSame('6.8000', $db->owner['promo_price']);
         $this->assertSame('resolved', $db->conflict['decision']);
+        $priorLookup = array_values(array_filter($db->reads, static fn(array $read): bool =>
+            str_contains($read['sql'], 'FROM product_price_history')))[0];
+        $this->assertStringContainsString('currency=?', $priorLookup['sql']);
+        $this->assertStringNotContainsString('SELECT currency FROM bigcommerce_stores', $priorLookup['sql']);
+        $this->assertSame(['2xoeaz93e6', 12723, null, 'EUR', '2026-12-01 00:02:11'], $priorLookup['params']);
     }
 
     public function testActiveLegacyOwnerCanApplyCorrectedDiscountAfterRecovery(): void {
@@ -108,6 +113,7 @@ class PriceOwnershipLegacyRecoveryTest extends TestCase {
 class LegacyPriceRecoveryFakeDb extends Database {
     public array $owner;
     public array $conflict;
+    public array $reads = [];
 
     public function __construct(
         private int $promotionId,
@@ -131,10 +137,12 @@ class LegacyPriceRecoveryFakeDb extends Database {
     public function item(): array { return $this->owner; }
 
     public function fetchOne($sql, $params = []) {
+        $this->reads[] = ['sql' => $sql, 'params' => $params];
         if (str_contains($sql, 'FROM promotions')) {
             return ['created_at' => '2026-11-27 14:25:22', 'active_now' => (int)$this->active];
         }
         if (str_contains($sql, 'FROM price_conflicts')) return $this->conflict;
+        if (str_contains($sql, 'FROM bigcommerce_stores')) return ['currency' => 'EUR'];
         if (str_contains($sql, 'FROM product_price_history')) return ['price' => $this->priorPrice];
         return false;
     }
