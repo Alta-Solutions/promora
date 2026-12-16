@@ -251,6 +251,7 @@ do {
             }
             $cache = new \App\Services\ProductCacheService($db);
             $removed = $promotionService->withProductPromotionRules($ids[0], fn() => $cache->verifyProductVariants($ids[0]));
+            $queue->scheduleProductRetries($job, [['product_id' => $ids[0]]]);
             $successCount = $processedCount = 1;
             logMsg("Verified product {$ids[0]}; removed {$removed} stale variant(s).");
         } elseif ($job['job_type'] === 'cleanup_promotion_field') {

@@ -6,6 +6,7 @@ use App\Services\ProductCacheService;
 use App\Services\QueueService;
 use App\Support\Csrf;
 use App\Support\StoreSettings;
+use App\Support\StorePriceTarget;
 use App\Support\Translator;
 
 class SettingsController {
@@ -25,6 +26,7 @@ class SettingsController {
         }
 
         $settings['allowed_filters'] = $this->normalizeAllowedFilters($settings['allowed_filters'] ?? []);
+        $promotionPriceTarget = StorePriceTarget::normalize($settings['promotion_price_target'] ?? null);
         $availableCustomFieldFilters = $this->getAvailableCustomFieldFilters($settings['allowed_filters'], $db);
         $promotionCustomFieldName = $settings['promotion_custom_field_name'] ?? \Config::$CUSTOM_FIELD_NAME;
         $availableLanguages = Translator::availableLocales();
@@ -60,10 +62,19 @@ class SettingsController {
 
         $db = Database::getInstance();
         $storeHash = $_SESSION['store_hash'] ?? $db->getStoreContext();
+        $db->setStoreContext($storeHash);
         $enableOmnibus = isset($_POST['enable_omnibus']) ? 1 : 0;
         $rawInput = $_POST['custom_fields'] ?? [];
         $promotionCustomFieldName = trim($_POST['promotion_custom_field_name'] ?? '');
         $language = Translator::normalizeLocale($_POST['language'] ?? Translator::locale());
+        $requestedPriceTarget = $_POST['promotion_price_target'] ?? null;
+        if ($requestedPriceTarget !== null
+            && !in_array($requestedPriceTarget, [StorePriceTarget::VARIANTS, StorePriceTarget::PARENT], true)) {
+            $_SESSION['flash_message'] = \trans('settings.flash.invalid_price_target');
+            $_SESSION['flash_type'] = 'error';
+            header('Location: index.php?route=settings');
+            exit;
+        }
 
         $filtersArray = is_array($rawInput) ? $rawInput : explode(',', (string)$rawInput);
         $filtersArray = $this->normalizeAllowedFilters($filtersArray);
@@ -103,18 +114,73 @@ class SettingsController {
                 }
             }
 
-            $settings['allowed_filters'] = $filtersArray;
-            $settings['promotion_custom_field_name'] = $promotionCustomFieldName;
-            $settings['language'] = $language;
-
-            $db->query(
-                "UPDATE bigcommerce_stores SET settings = ?, enable_omnibus = ? WHERE store_hash = ?",
-                [json_encode($settings, JSON_UNESCAPED_UNICODE), $enableOmnibus, $storeHash]
-            );
+            (new \App\Services\PromotionService($db))->withPromotionRules(function () use (
+                $db, $storeHash, $requestedPriceTarget, $filtersArray,
+                $promotionCustomFieldName, $language, $enableOmnibus
+            ): void {
+                $db->beginTransaction();
+                try {
+                $current = $db->fetchOne('SELECT settings FROM bigcommerce_stores WHERE store_hash=?', [$storeHash]);
+                $currentSettings = json_decode((string)($current['settings'] ?? '{}'), true);
+                $currentSettings = is_array($currentSettings) ? $currentSettings : [];
+                $requestedPriceTarget ??= StorePriceTarget::normalize($currentSettings['promotion_price_target'] ?? null);
+                $priceTargetChanged = StorePriceTarget::normalize($currentSettings['promotion_price_target'] ?? null) !== $requestedPriceTarget;
+                if ($priceTargetChanged) {
+                    $busy = $db->fetchOne("SELECT id FROM promotions WHERE store_hash=? AND status='active'
+                        AND start_date<=NOW() AND end_date>=NOW() LIMIT 1", [$storeHash]);
+                    $owners = $db->fetchOne('SELECT id FROM promotion_products WHERE store_hash=? LIMIT 1', [$storeHash]);
+                    $jobs = $db->fetchOne("SELECT id FROM sync_jobs WHERE store_hash=? AND status IN ('pending','processing')
+                        AND job_type IN ('sync_promotion','single_sync','cleanup','cleanup_single','webhook_event',
+                            'resume_correction','retry_promotion_product','verify_variants','cleanup_promotion_field',
+                            'omnibus_sync','omnibus_sync_products') LIMIT 1", [$storeHash]);
+                    if ($busy || $owners || $jobs) {
+                        throw new \DomainException('price_target_busy');
+                    }
+                    if ($requestedPriceTarget === StorePriceTarget::PARENT) {
+                        $unverified = $db->fetchOne('SELECT id FROM products_cache WHERE store_hash=?
+                            AND variant_id IS NULL AND variant_roster_verified=0 LIMIT 1', [$storeHash]);
+                        $failedVerification = $db->fetchOne("SELECT id FROM sync_jobs WHERE store_hash=?
+                            AND job_type='verify_variants' AND status='failed' LIMIT 1", [$storeHash]);
+                        $unknownPricing = $db->fetchOne('SELECT id FROM products_cache WHERE store_hash=?
+                            AND variant_id IS NOT NULL AND price_inherited IS NULL LIMIT 1', [$storeHash]);
+                        if ($unknownPricing || $unverified || $failedVerification) {
+                            throw new \DomainException('price_target_cache_unknown');
+                        }
+                        $variantSales = $db->fetchOne('SELECT id FROM products_cache WHERE store_hash=? AND variant_id IS NOT NULL
+                            AND sale_price IS NOT NULL AND sale_price>0 LIMIT 1', [$storeHash]);
+                        if ($variantSales) {
+                            throw new \DomainException('price_target_variant_sales');
+                        }
+                    }
+                }
+                $currentSettings['allowed_filters'] = $filtersArray;
+                $currentSettings['promotion_custom_field_name'] = $promotionCustomFieldName;
+                $currentSettings['language'] = $language;
+                $currentSettings['promotion_price_target'] = $requestedPriceTarget;
+                $db->query('UPDATE bigcommerce_stores SET settings=?, enable_omnibus=? WHERE store_hash=?',
+                    [json_encode($currentSettings, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), $enableOmnibus, $storeHash]);
+                if ($priceTargetChanged && $enableOmnibus) {
+                    $count = $this->countOmnibusParentProducts($db, $storeHash);
+                    $queued = (new QueueService($storeHash))->createOmnibusSyncJob($count);
+                    if (empty($queued['created'])) {
+                        throw new \DomainException('price_target_busy');
+                    }
+                }
+                $db->commit();
+                } catch (\Throwable $e) {
+                    $db->rollback();
+                    throw $e;
+                }
+            });
 
             Translator::setLocale($language);
             $_SESSION['flash_message'] = \trans('settings.flash.saved');
             $_SESSION['flash_type'] = 'success';
+            header('Location: index.php?route=settings');
+            exit;
+        } catch (\DomainException $e) {
+            $_SESSION['flash_message'] = \trans('settings.flash.' . $e->getMessage());
+            $_SESSION['flash_type'] = 'error';
             header('Location: index.php?route=settings');
             exit;
         } catch (\Exception $e) {

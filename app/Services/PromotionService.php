@@ -4,6 +4,7 @@ namespace App\Services;
 use App\Models\Promotion;
 use App\Models\Database;
 use App\Services\QueueService;
+use App\Support\StorePriceTarget;
 
 class PromotionService {
     private ?PriceOwnershipService $ownership = null;
@@ -22,6 +23,8 @@ class PromotionService {
     private $promotionProductExclusionMap = null;
     private const API_PRODUCT_LIMIT = 250;
     private array $filterTextComparisons = [];
+    private array $parentFilterMatches = [];
+    private array $parentFamilies = [];
     private const COST_PRICE_BLOCK_ENABLED_ITEM_FLAG = '_cost_price_block_enabled';
     private const MANUAL_UNBLOCK_ITEM_FLAG = '_manual_cost_price_unblock';
     private const CHANGE_TYPE_STANDARD = 'standard';
@@ -605,6 +608,8 @@ class PromotionService {
         if ($hasMore) {
             $items = array_slice($items, 0, $limit);
         }
+        $this->parentFamilies = [];
+        $this->prefetchParentPricingContext($items);
         
         $preview = [];
         foreach ($items as $item) {
@@ -620,7 +625,8 @@ class PromotionService {
                 $discountPercent,
                 $omnibusReferenceAt,
                 true,
-                $skipItemOmnibusRevalidation
+                $skipItemOmnibusRevalidation,
+                (int)($existingPreviewPromotion['id'] ?? 0)
             );
             if ($row !== null) {
                 $preview[] = $row;
@@ -642,6 +648,7 @@ class PromotionService {
             'next_cursor' => $hasMore ? $this->encodePreviewCursor(end($items), $filters, $search) : null,
             'has_more' => $hasMore,
             'no_inclusion_filters' => $parsedFilters->groups() === [],
+            'pricing_scope' => $this->isParentPricing() ? 'parent' : 'variants',
             'page_total_invalid_products' => $pageInvalidProducts,
             'page_total_savings' => $pageSavings,
             'products' => $preview
@@ -1078,6 +1085,8 @@ class PromotionService {
     }
 
     private function applyPromotionPage(array $promotion, array $activePromotions, array $items): array {
+        $this->parentFilterMatches = [];
+        $this->parentFamilies = [];
         $visited = count($items);
         if ($items && $this->ownership) {
             $cacheIds = array_column($items, 'id');
@@ -1103,6 +1112,7 @@ class PromotionService {
             $this->prefetchPromotionProductExclusions($activePromotions, $items);
         }
         $items = $this->attachSkuFamilyContext($items, $activePromotions);
+        $this->prefetchParentPricingContext($items, $activePromotions);
         $productPromotions = [];
         $zeroPriceSkipped = 0;
 
@@ -1212,17 +1222,33 @@ class PromotionService {
         unset($promo);
 
         $completedCount = count($appliedPromotions);
+        $coveredPromotions = $appliedPromotions;
         $appliedPromotions = array_filter($appliedPromotions, function ($item) use ($stableOwners) {
             $owner = $stableOwners[$this->getPromotionItemKey($item['product_id'],$item['variant_id'] ?? null)] ?? null;
             return !$owner || !$item['custom_field_id'] || $owner['custom_field_id'] != $item['custom_field_id']
                 || (float)$item['cached_sale_price'] !== (float)$item['promo_price']
                 || $item['product_name'] !== $owner['product_name'] || (float)$item['original_price'] !== (float)$owner['original_price'];
         });
-        if ($this->ownership && $appliedPromotions) {
+        $needsTransaction = $this->ownership && ($appliedPromotions || ($this->isParentPricing() && $coveredPromotions));
+        if ($needsTransaction) {
             $this->db->beginTransaction();
         }
         try {
             $this->batchSavePromotionProducts($appliedPromotions, $promotionAppliedAt);
+            if ($this->isParentPricing()) {
+                foreach ($coveredPromotions as $applied) {
+                    if (($applied['variant_id'] ?? null) !== null) continue;
+                    $owner = $this->db->fetchOne('SELECT first_applied_at FROM promotion_products
+                        WHERE store_hash=? AND promotion_id=? AND product_id=? AND variant_id IS NULL',
+                        [$this->storeHash, $applied['promotion_id'], $applied['product_id']]);
+                    foreach ($this->parentFamilies[(int)$applied['product_id']] ?? [] as $variant) {
+                        $this->db->query('INSERT IGNORE INTO promotion_inherited_variants
+                            (store_hash,promotion_id,product_id,variant_id,first_applied_at) VALUES (?,?,?,?,?)',
+                            [$this->storeHash, $applied['promotion_id'], $applied['product_id'],
+                                $variant['variant_id'], $owner['first_applied_at']]);
+                    }
+                }
+            }
             if ($appliedPromotions) {
                 $this->recordAppliedPromotionItems($this->buildPromotionArchiveMetaFromAppliedItems($appliedPromotions), $appliedPromotions);
             }
@@ -1233,11 +1259,11 @@ class PromotionService {
             foreach ($appliedPromotions as $item) {
                 $this->ownership?->confirmed($item);
             }
-            if ($this->ownership && $appliedPromotions) {
+            if ($needsTransaction) {
                 $this->db->commit();
             }
         } catch (\Throwable $e) {
-            if ($this->ownership && $appliedPromotions) {
+            if ($needsTransaction) {
                 $this->db->rollback();
             }
             throw $e;
@@ -1343,8 +1369,12 @@ class PromotionService {
         $toRestore = [];
         $toApply = [];
         $items = $this->attachSkuFamilyContext($items, $activePromotions);
+        $this->prefetchParentPricingContext($items, $activePromotions);
 
         foreach ($items as $item) {
+            if ($this->isParentPricing() && $this->variantVerificationPending((int)$item['product_id'])) {
+                continue;
+            }
             $bestCandidate = $this->calculateBestPromotionCandidate($item, $activePromotions);
 
             if ($bestCandidate && (int)$bestCandidate['promotion_id'] === $promotionId) {
@@ -1449,6 +1479,12 @@ class PromotionService {
     }
 
     private function processProductsBatch($products, $specificPromoId = null) {
+        $this->parentFilterMatches = [];
+        $this->parentFamilies = [];
+        if ($this->isParentPricing()) {
+            $products = array_values(array_filter($products, static fn(array $row): bool =>
+                ($row['variant_id'] ?? null) === null));
+        }
         $synced = 0;
         $errors = 0;
         $cleaned = 0;
@@ -1458,8 +1494,12 @@ class PromotionService {
         // Dohvati sve trenutno aktivne promocije za poređenje prioriteta
         $activePromotions = $this->normalizeActivePromotionsForBatch($this->promotionModel->findActive());
         $products = $this->attachSkuFamilyContext($products, $activePromotions);
+        $this->prefetchParentPricingContext($products, $activePromotions);
 
         foreach ($products as $product) {
+            if ($this->isParentPricing() && $this->variantVerificationPending((int)$product['product_id'])) {
+                continue;
+            }
             try {
                 // Pronađi najbolju promociju za ovaj konkretan proizvod
                 $bestPromo = $this->calculateBestPromotionCandidate($product, $activePromotions);
@@ -1630,7 +1670,8 @@ class PromotionService {
         float $discountPercent,
         $referenceAt = null,
         bool $referenceAtResolved = false,
-        bool $skipOmnibusRevalidation = false
+        bool $skipOmnibusRevalidation = false,
+        int $promotionId = 0
     ): ?array {
         if (empty($item['price']) || (float)$item['price'] <= 0) {
             return null;
@@ -1651,6 +1692,8 @@ class PromotionService {
             $omnibus = $this->markOmnibusRevalidationSkipped($omnibus);
         }
         $validation = $this->validateCalculatedPrice($omnibus, $item, $promoPrice);
+        $validation = $this->validateParentFamily($validation, $item, $promoPrice, $omnibusReferenceAt,
+            $skipOmnibusRevalidation, $promotionId);
 
         return [
             'id' => $item['id'],
@@ -1702,6 +1745,8 @@ class PromotionService {
             $omnibus = $this->markOmnibusRevalidationSkipped($omnibus);
         }
         $validation = $this->validateCalculatedPrice($omnibus, $product, $promoPrice);
+        $validation = $this->validateParentFamily($validation, $product, $promoPrice, $omnibusReferenceAt,
+            $existingPromotionProductCurrentForTerms, (int)$promotion['id']);
 
         return [
             'id' => $promotion['id'],
@@ -1906,6 +1951,101 @@ class PromotionService {
         return $validation;
     }
 
+    private function validateParentFamily(array $validation, array $parent, float $promoPrice,
+        $referenceAt, bool $skipOmnibusRevalidation, int $promotionId = 0): array {
+        if (!$this->isParentPricing() || !empty($parent['variant_id'])) {
+            return $validation;
+        }
+        $productId = (int)($parent['product_id'] ?? 0);
+        if ($productId <= 0) return $validation;
+        if (!array_key_exists($productId, $this->parentFamilies)) {
+            $this->parentFamilies[$productId] = $this->db->fetchAll(
+                'SELECT * FROM products_cache WHERE store_hash=? AND product_id=? AND variant_id IS NOT NULL',
+                [$this->storeHash, $productId]
+            );
+        }
+        $validation['family_variant_count'] = count($this->parentFamilies[$productId]);
+        if ($validation['family_variant_count'] > 0) {
+            // Variant products are purchased through their variants. The parent is only the write target.
+            $neutral = $validation;
+            $neutral['will_apply'] = true;
+            $neutral['omnibus_valid'] = true;
+            $neutral['omnibus_warning'] = '';
+            $neutral['omnibus_invalid_reason'] = null;
+            $validation = $this->validateCalculatedPrice($neutral, $parent, $promoPrice);
+        }
+        $familyReference = null;
+        $coveredVariants = [];
+        if ($skipOmnibusRevalidation && $promotionId > 0) {
+            $rows = $this->db->fetchAll('SELECT covered.variant_id FROM promotion_inherited_variants covered
+                JOIN promotion_products owner ON owner.store_hash=covered.store_hash
+                    AND owner.promotion_id=covered.promotion_id AND owner.product_id=covered.product_id
+                    AND owner.variant_id IS NULL AND owner.first_applied_at=covered.first_applied_at
+                WHERE covered.store_hash=? AND covered.promotion_id=? AND covered.product_id=?',
+                [$this->storeHash, $promotionId, $productId]);
+            $coveredVariants = array_fill_keys(array_map('intval', array_column($rows, 'variant_id')), true);
+        }
+        foreach ($this->parentFamilies[$productId] as $variant) {
+            if ((int)($variant['price_inherited'] ?? 0) !== 1
+                || (isset($variant['sale_price']) && (float)$variant['sale_price'] > 0)) {
+                $validation['will_apply'] = false;
+                $validation['promotion_invalid_reason'] = 'variant_price_override';
+                $validation['promotion_invalid_reasons'][] = 'variant_price_override';
+                $validation['promotion_warning'] = trim(($validation['promotion_warning'] ?? '') . ' '
+                    . $this->translateMessage('promotions.preview.variant_price_override', [],
+                        'A variant has its own price or sale price; this product cannot use parent pricing.'));
+                break;
+            }
+            $variant[self::COST_PRICE_BLOCK_ENABLED_ITEM_FLAG] = !empty($parent[self::COST_PRICE_BLOCK_ENABLED_ITEM_FLAG]);
+            $variant[self::MANUAL_UNBLOCK_ITEM_FLAG] = !empty($parent[self::MANUAL_UNBLOCK_ITEM_FLAG]);
+            $variantOmnibus = $this->validatePromotionPriceAgainstOmnibus($variant, $promoPrice, $referenceAt);
+            if ($skipOmnibusRevalidation && isset($coveredVariants[(int)$variant['variant_id']])
+                && empty($variantOmnibus['will_apply'])) {
+                $variantOmnibus = $this->markOmnibusRevalidationSkipped($variantOmnibus);
+            }
+            $variantValidation = $this->validateCalculatedPrice($variantOmnibus, $variant, $promoPrice);
+            if ($variantValidation['margin_after_discount'] !== null
+                && ($validation['margin_after_discount'] === null
+                    || $variantValidation['margin_after_discount'] < $validation['margin_after_discount'])) {
+                foreach (['cost_price', 'tax_rate', 'promo_price_ex_tax', 'promo_margin', 'margin_after_discount',
+                    'cost_price_valid', 'cost_price_status', 'cost_price_warning'] as $field) {
+                    $validation[$field] = $variantValidation[$field];
+                }
+            }
+            if (!empty($variantValidation['cost_price_overridden'])) {
+                $validation['cost_price_overridden'] = true;
+                $validation['promotion_warning'] = trim(($validation['promotion_warning'] ?? '') . ' '
+                    . $variantValidation['promotion_warning']);
+            }
+            if (isset($variantValidation['omnibus_reference_price'])) {
+                $reference = (float)$variantValidation['omnibus_reference_price'];
+                $familyReference = $familyReference === null ? $reference : min($familyReference, $reference);
+            }
+            if (empty($variantValidation['will_apply'])) {
+                $validation['will_apply'] = false;
+                if (empty($variantValidation['omnibus_valid'])) {
+                    $validation['omnibus_valid'] = false;
+                    $validation['omnibus_status'] = 'invalid';
+                }
+                $validation['promotion_invalid_reason'] = $variantValidation['promotion_invalid_reason'] ?? 'variant_invalid';
+                $validation['promotion_invalid_reasons'] = array_values(array_unique(array_merge(
+                    $validation['promotion_invalid_reasons'] ?? [], $variantValidation['promotion_invalid_reasons'] ?? []
+                )));
+                $validation['promotion_warning'] = trim(($validation['promotion_warning'] ?? '') . ' '
+                    . $this->translateMessage('promotions.preview.variant_invalid_prefix',
+                        ['sku' => (string)(($variant['sku'] ?? '') ?: $variant['variant_id'])],
+                        'Variant ' . (string)(($variant['sku'] ?? '') ?: $variant['variant_id']) . ':') . ' '
+                    . ($variantValidation['promotion_warning'] ?? 'Promotion price is not valid.'));
+                break;
+            }
+        }
+        if ($familyReference !== null) {
+            $validation['omnibus_reference_price'] = $familyReference;
+            $validation['lowest_price_30d'] = $familyReference;
+        }
+        return $validation;
+    }
+
     private function applyCostPriceGuard(array $validation, array $item, float $promoPrice): array {
         $costPriceBlockEnabled = !empty($item[self::COST_PRICE_BLOCK_ENABLED_ITEM_FLAG]);
         $costPrice = $this->normalizeCostPrice($item['cost_price'] ?? null);
@@ -2017,6 +2157,39 @@ class PromotionService {
         return !empty($config['enable_omnibus']);
     }
 
+    private function isParentPricing(): bool {
+        $settings = json_decode((string)($this->getStoreConfig()['settings'] ?? '{}'), true);
+        return StorePriceTarget::normalize(is_array($settings) ? ($settings['promotion_price_target'] ?? null) : null)
+            === StorePriceTarget::PARENT;
+    }
+
+    private function variantVerificationPending(int $productId): bool {
+        $row = $this->db->fetchOne('SELECT variant_roster_verified FROM products_cache
+            WHERE store_hash=? AND product_id=? AND variant_id IS NULL', [$this->storeHash, $productId]);
+        return $row && (int)$row['variant_roster_verified'] !== 1;
+    }
+
+    private function prefetchParentPricingContext(array $items, array $activePromotions = []): void {
+        if (!$this->isParentPricing() || $items === []) return;
+        $ids = array_values(array_unique(array_filter(array_map('intval', array_column($items, 'product_id')))));
+        if ($ids === []) return;
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        foreach ($ids as $id) $this->parentFamilies[$id] = [];
+        $variants = $this->db->fetchAll("SELECT * FROM products_cache WHERE store_hash=?
+            AND product_id IN ($marks) AND variant_id IS NOT NULL", [$this->storeHash, ...$ids]);
+        foreach ($variants as $variant) {
+            $this->parentFamilies[(int)$variant['product_id']][] = $variant;
+        }
+        foreach ($activePromotions as $promotion) {
+            $filters = PromotionFilters::from($promotion['parsed_filters'] ?? $promotion['filters'] ?? []);
+            $hash = hash('sha256', $filters->fingerprint());
+            $matched = array_fill_keys($this->cacheService->matchingParentIds($filters, $ids), true);
+            foreach ($ids as $id) {
+                $this->parentFilterMatches[$id . ':' . $hash] = isset($matched[$id]);
+            }
+        }
+    }
+
     private function getStoreCurrency(): string {
         $config = $this->getStoreConfig();
         return $config['currency'] ?? 'USD';
@@ -2027,10 +2200,15 @@ class PromotionService {
             return $this->storeConfigCache;
         }
 
-        $config = $this->db->fetchOne(
-            "SELECT enable_omnibus, currency FROM bigcommerce_stores WHERE store_hash = ?",
-            [$this->storeHash]
-        );
+        try {
+            $config = $this->db->fetchOne(
+                "SELECT enable_omnibus, currency, settings FROM bigcommerce_stores WHERE store_hash = ?",
+                [$this->storeHash]
+            );
+        } catch (\PDOException $e) {
+            if (!str_contains($e->getMessage(), 'no such table')) throw $e;
+            $config = null;
+        }
 
         $this->storeConfigCache = is_array($config) ? $config : [
             'enable_omnibus' => 0,
@@ -2572,6 +2750,11 @@ class PromotionService {
      */
     private function productMatchesFilters(array $product, $filters): bool {
         $filters = PromotionFilters::from($filters);
+        if ($this->isParentPricing() && empty($product['variant_id'])) {
+            $productId = (int)($product['product_id'] ?? 0);
+            $key = $productId . ':' . hash('sha256', $filters->fingerprint());
+            return $this->parentFilterMatches[$key] ??= $this->cacheService->parentMatchesFilters($productId, $filters);
+        }
 
         foreach ($filters->groups() as $group) {
             $requireAll = $group['operator'] === 'all';
@@ -2941,7 +3124,8 @@ class PromotionService {
             $update = [
                 'product_id' => $promo['product_id'],
                 'variant_id' => $promo['variant_id'] ?? null,
-                'sale_price' => $promo['promo_price']
+                'sale_price' => $promo['promo_price'],
+                'promotion_id' => $promo['promotion_id']
             ];
 
             if ($recordedAt !== null) {

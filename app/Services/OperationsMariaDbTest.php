@@ -95,6 +95,241 @@ final class OperationsMariaDbTest extends TestCase {
         $check($cases[0][0], ['red', 'no_sku', 'simple', 'other', 'future']);
     }
 
+    public function testParentPriceTargetSelectsWholeFamiliesAndAppliesFamilyExclusions(): void {
+        $store = $this->db->getStoreContext();
+        $other = $store . '_other';
+        $this->db->query('INSERT INTO bigcommerce_stores(store_hash,access_token,context,settings,installed_at)
+            VALUES (?,?,?,?,NOW())', [$store, 'test', 'stores/' . $store,
+                json_encode(['promotion_price_target' => 'parent'])]);
+        $rows = [
+            ['parent', $store, 110, null, 'PARENT'],
+            ['red', $store, 110, 111, 'RED'],
+            ['blue', $store, 110, 112, 'BLUE'],
+            ['simple', $store, 220, null, 'SIMPLE'],
+            ['foreign', $other, 110, 113, 'FOREIGN'],
+        ];
+        foreach ($rows as [$key, $owner, $productId, $variantId, $sku]) {
+            $this->db->query('INSERT INTO products_cache
+                (id,store_hash,type,product_id,variant_id,name,sku,price,price_inherited,cached_at)
+                VALUES (?,?,?,?,?,?,?,?,?,NOW())', [$store . '_' . $key, $owner,
+                    $variantId === null ? 'product' : 'variant', $productId, $variantId,
+                    $key, $sku, 100, $variantId === null ? null : 1]);
+        }
+        $cache = new ProductCacheService($this->db, $this->createStub(BigCommerceAPI::class));
+        $filters = ['include_groups' => [['operator' => 'all', 'rules' => [
+            ['type' => 'sku:in', 'value' => ['RED']],
+        ]]]];
+        self::assertSame(['parent'], array_column($cache->getProductsByFilters($filters), 'name'));
+        self::assertSame(1, $cache->countProductsByFilters($filters));
+        self::assertTrue($cache->parentMatchesFilters(110, $filters));
+        self::assertSame(1, $cache->countProductsByFilters($filters, ['search' => 'PARENT']));
+        self::assertSame(1, $cache->countProductsByFilters($filters, ['search' => 'RED']));
+        $service = new PromotionService($this->db, $this->createStub(BigCommerceAPI::class));
+        $preview = $service->previewPromotionProducts($filters, 10);
+        self::assertSame('parent', $preview['pricing_scope']);
+        self::assertSame(1, $preview['total_products']);
+        self::assertCount(1, $preview['products']);
+        self::assertSame(2, $preview['products'][0]['family_variant_count']);
+        $filters['exclude'] = ['sku:in' => ['BLUE']];
+        self::assertSame([], $cache->getProductsByFilters($filters));
+        self::assertSame(0, $cache->countProductsByFilters($filters));
+        self::assertSame(2, $cache->countProductsByFilters());
+        $this->db->query('UPDATE products_cache SET variant_roster_verified=0
+            WHERE store_hash=? AND product_id=110 AND variant_id IS NULL', [$store]);
+        self::assertFalse($cache->parentMatchesFilters(110, ['sku:in' => ['RED']]));
+        $api = $this->createStub(BigCommerceAPI::class);
+        $api->method('getCompleteVariantIds')->willReturn([112]);
+        $cache = new ProductCacheService($this->db, $api);
+        self::assertSame(1, $cache->verifyProductVariants(110));
+        self::assertFalse($cache->parentMatchesFilters(110, ['sku:in' => ['RED']]));
+        self::assertSame(2, $cache->countProductsByFilters());
+    }
+
+    public function testParentPriceTargetRejectsVariantOverridesAndVariantCostViolations(): void {
+        $store = $this->db->getStoreContext();
+        $this->db->query('INSERT INTO bigcommerce_stores(store_hash,access_token,context,settings,installed_at)
+            VALUES (?,?,?,?,NOW())', [$store, 'test', 'stores/' . $store,
+                json_encode(['promotion_price_target' => 'parent'])]);
+        $this->db->query('INSERT INTO products_cache
+            (id,store_hash,type,product_id,variant_id,name,sku,price,cost_price,tax_rate,price_inherited,cached_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,NOW())', [$store . '_parent', $store, 'product', 311, null,
+                'Parent', 'PARENT', 100, 50, 0, null]);
+        $this->db->query('INSERT INTO products_cache
+            (id,store_hash,type,product_id,variant_id,name,sku,price,cost_price,tax_rate,price_inherited,cached_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,NOW())', [$store . '_variant', $store, 'variant', 311, 312,
+                'Variant', 'VARIANT', 100, 95, 0, 1]);
+        $service = new PromotionService($this->db, $this->createStub(BigCommerceAPI::class));
+        $candidateMethod = new \ReflectionMethod(PromotionService::class, 'buildPromotionCandidate');
+        $parent = $this->db->fetchOne('SELECT * FROM products_cache WHERE store_hash=? AND product_id=311
+            AND variant_id IS NULL', [$store]);
+        $promotion = ['id' => 1, 'name' => 'Test', 'discount_percent' => 10, 'priority' => 1,
+            'start_date' => date('Y-m-d H:i:s'), 'created_at' => date('Y-m-d H:i:s'),
+            'filters' => ['include_groups' => [], '_block_below_cost_price' => true]];
+        $candidate = $candidateMethod->invoke($service, $parent, $promotion);
+        self::assertFalse($candidate['will_apply']);
+        self::assertContains('below_cost_price', $candidate['promotion_invalid_reasons']);
+        $promotion['filters']['_manual_unblocked_items'] = ['p_311'];
+        $service = new PromotionService($this->db, $this->createStub(BigCommerceAPI::class));
+        $candidate = $candidateMethod->invoke($service, $parent, $promotion);
+        self::assertTrue($candidate['will_apply']);
+        self::assertTrue($candidate['cost_price_overridden']);
+        self::assertEquals(-5, $candidate['margin_after_discount']);
+        $this->db->query('UPDATE products_cache SET cost_price=50, price_inherited=0
+            WHERE store_hash=? AND product_id=311 AND variant_id=312', [$store]);
+        $service = new PromotionService($this->db, $this->createStub(BigCommerceAPI::class));
+        $candidate = $candidateMethod->invoke($service, $parent, $promotion);
+        self::assertFalse($candidate['will_apply']);
+        self::assertSame('variant_price_override', $candidate['promotion_invalid_reason']);
+    }
+
+    public function testParentPriceWriteLogsInheritedVariantEffectivePrice(): void {
+        $store = $this->db->getStoreContext();
+        $this->db->query('INSERT INTO bigcommerce_stores
+            (store_hash,access_token,context,settings,enable_omnibus,currency,installed_at)
+            VALUES (?,?,?,?,?,?,NOW())', [$store, 'test', 'stores/' . $store,
+                json_encode(['promotion_price_target' => 'parent']), 1, 'USD']);
+        foreach ([['parent', null, null], ['variant', 412, 1]] as [$name, $variantId, $inherited]) {
+            $this->db->query('INSERT INTO products_cache
+                (id,store_hash,type,product_id,variant_id,name,sku,price,price_inherited,cached_at)
+                VALUES (?,?,?,?,?,?,?,?,?,NOW())', [$store . '_' . $name, $store,
+                    $variantId === null ? 'product' : 'variant', 411, $variantId, $name, strtoupper($name),
+                    100, $inherited]);
+        }
+        $this->db->query("INSERT INTO promotions(store_hash,name,discount_percent,start_date,end_date,filters,status,created_at)
+            VALUES (?,'Parent sale',10,NOW()-INTERVAL 1 HOUR,NOW()+INTERVAL 1 HOUR,'{}','active',NOW())", [$store]);
+        $promotionId = (int)$this->db->lastInsertId();
+        $this->db->query("INSERT INTO promotion_products
+            (store_hash,promotion_id,product_id,product_name,original_price,promo_price,prior_price_known,first_applied_at)
+            VALUES (?,?,411,'Parent',100,90,1,NOW())", [$store, $promotionId]);
+        $cache = new ProductCacheService($this->db, $this->createStub(BigCommerceAPI::class));
+        $cache->updatePriceCacheDirectly([['product_id' => 411, 'variant_id' => null, 'sale_price' => 90,
+            'recorded_at' => date('Y-m-d H:i:s', time() - 2)]]);
+        $variant = $this->db->fetchOne('SELECT sale_price FROM products_cache WHERE store_hash=? AND product_id=411
+            AND variant_id=412', [$store]);
+        self::assertNull($variant['sale_price']);
+        $history = $this->db->fetchOne('SELECT price, parent_promotion_id FROM product_price_history WHERE store_hash=?
+            AND product_id=411 AND variant_id=412 ORDER BY id DESC LIMIT 1', [$store]);
+        self::assertEquals(90, (float)$history['price']);
+        self::assertSame($promotionId, (int)$history['parent_promotion_id']);
+        $owner = $this->db->fetchOne('SELECT first_applied_at FROM promotion_products
+            WHERE store_hash=? AND promotion_id=? AND product_id=411', [$store, $promotionId]);
+        $correction = new PromotionApplicationCorrectionService($this->db);
+        $historyMethod = new \ReflectionMethod(PromotionApplicationCorrectionService::class, 'fetchAffectedHistoryRows');
+        $active = ['product_id' => 411, 'variant_id' => null, 'promo_price' => 90,
+            'promotion_id' => $promotionId, 'first_applied_at' => $owner['first_applied_at']];
+        $this->db->query('UPDATE products_cache SET price_inherited=0
+            WHERE store_hash=? AND product_id=411 AND variant_id=412', [$store]);
+        $selected = $historyMethod->invoke($correction, $store, $active);
+        self::assertContains(412, array_map('intval', array_column($selected, 'variant_id')));
+        $this->db->query('UPDATE products_cache SET price_inherited=1
+            WHERE store_hash=? AND product_id=411 AND variant_id=412', [$store]);
+        $cache->updatePriceCacheDirectly([['product_id' => 411, 'variant_id' => null, 'sale_price' => null,
+            'recorded_at' => date('Y-m-d H:i:s')]]);
+        $history = $this->db->fetchOne('SELECT price FROM product_price_history WHERE store_hash=?
+            AND product_id=411 AND variant_id=412 ORDER BY id DESC LIMIT 1', [$store]);
+        self::assertEquals(100, (float)$history['price']);
+    }
+
+    public function testCatalogCacheKeepsVariantPriceInheritanceEvenWhenValuesMatch(): void {
+        $store = $this->db->getStoreContext();
+        $this->db->query('INSERT INTO bigcommerce_stores
+            (store_hash,access_token,context,enable_omnibus,currency,installed_at)
+            VALUES (?,?,?,1,?,NOW())', [$store, 'test', 'stores/' . $store, 'USD']);
+        $cache = new ProductCacheService($this->db, $this->createStub(BigCommerceAPI::class));
+        $cache->batchCacheProducts([[
+            'id' => 511, 'name' => 'Parent', 'sku' => 'PARENT', 'price' => 100, 'sale_price' => 90, 'weight' => 0,
+            'variants' => [
+                ['id' => 512, 'sku' => 'INHERITED', 'price' => null,
+                    'option_values' => [['label' => 'Red']]],
+                ['id' => 513, 'sku' => 'EXPLICIT', 'price' => 100,
+                    'option_values' => [['label' => 'Blue']]],
+            ],
+        ]]);
+        $rows = $this->db->fetchAll('SELECT variant_id, price_inherited FROM products_cache
+            WHERE store_hash=? AND product_id=511 AND variant_id IS NOT NULL ORDER BY variant_id', [$store]);
+        self::assertSame([512, 513], array_map('intval', array_column($rows, 'variant_id')));
+        self::assertSame([1, 0], array_map('intval', array_column($rows, 'price_inherited')));
+        $prices = $this->db->fetchAll('SELECT variant_id,price FROM product_price_history
+            WHERE store_hash=? AND product_id=511 AND variant_id IS NOT NULL
+            ORDER BY variant_id,recorded_at DESC,id DESC', [$store]);
+        $latest = [];
+        foreach ($prices as $price) $latest[(int)$price['variant_id']] ??= (float)$price['price'];
+        self::assertSame([512 => 90.0, 513 => 100.0], $latest);
+    }
+
+    public function testParentModeCatalogRefreshLogsInheritedVariantSale(): void {
+        $store = $this->db->getStoreContext();
+        $this->db->query('INSERT INTO bigcommerce_stores
+            (store_hash,access_token,context,settings,enable_omnibus,currency,installed_at)
+            VALUES (?,?,?,?,?,?,NOW())', [$store, 'test', 'stores/' . $store,
+                json_encode(['promotion_price_target' => 'parent']), 1, 'USD']);
+        $cache = new ProductCacheService($this->db, $this->createStub(BigCommerceAPI::class));
+        $cache->batchCacheProducts([[
+            'id' => 611, 'name' => 'Parent', 'sku' => 'PARENT', 'price' => 100,
+            'sale_price' => 90, 'weight' => 0,
+            'variants' => [
+                ['id' => 612, 'sku' => 'VARIANT', 'price' => null,
+                    'sale_price' => null, 'option_values' => [['label' => 'Red']]],
+                ['id' => 613, 'sku' => 'ZERO', 'price' => null,
+                    'sale_price' => 0, 'option_values' => [['label' => 'Blue']]],
+                ['id' => 614, 'sku' => 'OWN', 'price' => 100,
+                    'sale_price' => null, 'option_values' => [['label' => 'Green']]],
+            ],
+        ]]);
+        $variant = $this->db->fetchOne('SELECT sale_price,price_inherited FROM products_cache
+            WHERE store_hash=? AND product_id=611 AND variant_id=612', [$store]);
+        self::assertNull($variant['sale_price']);
+        self::assertSame(1, (int)$variant['price_inherited']);
+        $history = $this->db->fetchOne('SELECT price FROM product_price_history WHERE store_hash=?
+            AND product_id=611 AND variant_id=612 ORDER BY recorded_at DESC,id DESC LIMIT 1', [$store]);
+        self::assertEquals(90, (float)$history['price']);
+        $zeroHistory = $this->db->fetchOne('SELECT price FROM product_price_history WHERE store_hash=?
+            AND product_id=611 AND variant_id=613 ORDER BY recorded_at DESC,id DESC LIMIT 1', [$store]);
+        self::assertEquals(90, (float)$zeroHistory['price']);
+        $ownHistory = $this->db->fetchOne('SELECT price FROM product_price_history WHERE store_hash=?
+            AND product_id=611 AND variant_id=614 ORDER BY recorded_at DESC,id DESC LIMIT 1', [$store]);
+        self::assertEquals(100, (float)$ownHistory['price']);
+    }
+
+    public function testNewVariantMustPassOmnibusBeforeInheritingExistingPromotion(): void {
+        $store = $this->db->getStoreContext();
+        $this->db->query('INSERT INTO bigcommerce_stores
+            (store_hash,access_token,context,settings,enable_omnibus,currency,installed_at)
+            VALUES (?,?,?,?,1,?,NOW())', [$store, 'test', 'stores/' . $store,
+                json_encode(['promotion_price_target' => 'parent']), 'USD']);
+        $this->db->query("INSERT INTO promotions
+            (store_hash,name,discount_percent,start_date,end_date,filters,status,created_at,omnibus_terms_updated_at)
+            VALUES (?,'Test',10,NOW()-INTERVAL 2 DAY,NOW()+INTERVAL 2 DAY,'{}','active',
+                NOW()-INTERVAL 2 DAY,NOW()-INTERVAL 2 DAY)", [$store]);
+        $promotionId = (int)$this->db->lastInsertId();
+        $this->db->query("INSERT INTO promotion_products
+            (store_hash,promotion_id,product_id,product_name,original_price,promo_price,
+                prior_price_known,first_applied_at,synced_at)
+            VALUES (?,?,811,'Parent',100,90,1,NOW()-INTERVAL 1 DAY,NOW())", [$store, $promotionId]);
+        foreach ([['product', null], ['variant', 812]] as [$type, $variantId]) {
+            $this->db->query('INSERT INTO products_cache
+                (id,store_hash,type,product_id,variant_id,name,price,price_inherited,cached_at)
+                VALUES (?,?,?,811,?,?,100,?,NOW())', [$store . $type, $store, $type,
+                    $variantId, $type, $variantId === null ? null : 1]);
+        }
+        $this->db->query("INSERT INTO product_price_history
+            (store_hash,product_id,variant_id,price,currency,recorded_at)
+            VALUES (?,811,812,70,'USD',NOW()-INTERVAL 5 DAY)", [$store]);
+        $parent = $this->db->fetchOne('SELECT * FROM products_cache WHERE store_hash=? AND product_id=811
+            AND variant_id IS NULL', [$store]);
+        $promotion = $this->db->fetchOne('SELECT * FROM promotions WHERE store_hash=? AND id=?',
+            [$store, $promotionId]);
+        $method = new \ReflectionMethod(PromotionService::class, 'buildPromotionCandidate');
+        $service = new PromotionService($this->db, $this->createStub(BigCommerceAPI::class));
+        self::assertFalse($method->invoke($service, $parent, $promotion)['will_apply']);
+        $this->db->query('INSERT INTO promotion_inherited_variants
+            (store_hash,promotion_id,product_id,variant_id,first_applied_at)
+            SELECT store_hash,promotion_id,product_id,812,first_applied_at FROM promotion_products
+            WHERE store_hash=? AND promotion_id=? AND product_id=811', [$store, $promotionId]);
+        $service = new PromotionService($this->db, $this->createStub(BigCommerceAPI::class));
+        self::assertTrue($method->invoke($service, $parent, $promotion)['will_apply']);
+    }
+
     public function testGroupedFiltersSelectTheSameCacheRowsInSqlAndPhp(): void {
         $store = $this->db->getStoreContext();
         $api = $this->createStub(BigCommerceAPI::class);

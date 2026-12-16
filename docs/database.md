@@ -26,6 +26,9 @@ Key fields:
 - `settings`
 - `updated_at`
 
+`settings.promotion_price_target` is `variants` (default) or `parent` and is scoped
+to the store. Parent mode needs a refreshed catalog cache before activation.
+
 ### `products_cache`
 
 Local product and variant cache used by filtering, previews, sync, and Omnibus.
@@ -38,6 +41,11 @@ Key fields:
 - `variant_id`
 - `price`
 - `sale_price`
+- `price_inherited`: nullable for old cache rows, 1 when a variant inherits the
+  parent base price, 0 when it defines its own base price. A catalog refresh fills
+  this field; unknown rows are ineligible for parent price writes.
+- `variant_roster_verified`: blocks parent promotion selection while a reported
+  missing variant awaits complete catalog verification.
 - `cost_price`
 - `tax_class_id`
 - `tax_rate`
@@ -274,6 +282,9 @@ Key fields:
 
 The lookup index includes `store_hash`, `product_id`, `variant_id`, `currency`,
 and `recorded_at`.
+Parent promotion price observations also record `parent_promotion_id` and
+`parent_promotion_started_at`. `promotion_inherited_variants` records the
+variants verified for a parent promotion lifecycle.
 
 Omnibus queries must filter out ignored rows with `ignored_at IS NULL`.
 Application corrections mark rows ignored instead of deleting them so the

@@ -42,6 +42,15 @@ $cacheStats = $cacheService->getCacheStats();
                 </div>
 
                 <div class="settings-group" style="padding-bottom: 24px; margin-bottom: 24px; border-bottom: 1px solid #e5e7eb;">
+                    <label class="settings-label" for="promotion-price-target"><?= trans_e('settings.price_target') ?></label>
+                    <select id="promotion-price-target" name="promotion_price_target" class="form-input" style="max-width: 320px;">
+                        <option value="variants" <?= $promotionPriceTarget === 'variants' ? 'selected' : '' ?>><?= trans_e('settings.price_target_variants') ?></option>
+                        <option value="parent" <?= $promotionPriceTarget === 'parent' ? 'selected' : '' ?>><?= trans_e('settings.price_target_parent') ?></option>
+                    </select>
+                    <div class="settings-helper" style="margin-top: 8px;"><?= trans_e('settings.price_target_help') ?></div>
+                </div>
+
+                <div class="settings-group" style="padding-bottom: 24px; margin-bottom: 24px; border-bottom: 1px solid #e5e7eb;">
                     <label class="settings-label"><?= trans_e('settings.omnibus_tracker') ?></label>
                     <p class="settings-helper" style="margin-bottom: 16px;">
                         <?= trans_e('settings.omnibus_help') ?> <code>lowest_price_30d</code>.

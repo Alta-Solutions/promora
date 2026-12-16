@@ -125,6 +125,8 @@ class PriceLogger {
         // 2. Pripremi batch INSERT samo za nove ili promenjene cene
         $insertValues = [];
         $insertParams = [];
+        $hasProvenance = count(array_filter($pricesToLog,
+            static fn(array $item): bool => isset($item['parent_promotion_id']))) > 0;
         $uniquePricesInBatch = []; // Sprečava dupli upis iste cene za isti proizvod (npr. od varijanti)
 
         foreach ($pricesToLog as $item) {
@@ -144,19 +146,26 @@ class PriceLogger {
             if ($lastPrice === null || (float)$lastPrice !== $newPrice) {
                 $normalizedRecordedAt = $this->normalizeRecordedAt($item['recorded_at'] ?? null);
                 if ($normalizedRecordedAt !== null) {
-                    $insertValues[] = '(?, ?, ?, ?, ?, ?)';
+                    $insertValues[] = $hasProvenance ? '(?, ?, ?, ?, ?, ?, ?, ?)' : '(?, ?, ?, ?, ?, ?)';
                     $insertParams = array_merge($insertParams, [$storeHash, $productId, $variantId, $newPrice, $item['currency'], $normalizedRecordedAt]);
+                    if ($hasProvenance) array_push($insertParams, $item['parent_promotion_id'] ?? null,
+                        $item['parent_promotion_started_at'] ?? null);
                     continue;
                 }
 
-                $insertValues[] = '(?, ?, ?, ?, ?, NOW())';
+                $insertValues[] = $hasProvenance ? '(?, ?, ?, ?, ?, NOW(), ?, ?)' : '(?, ?, ?, ?, ?, NOW())';
                 $insertParams = array_merge($insertParams, [$storeHash, $productId, $variantId, $newPrice, $item['currency']]);
+                if ($hasProvenance) array_push($insertParams, $item['parent_promotion_id'] ?? null,
+                    $item['parent_promotion_started_at'] ?? null);
             }
         }
 
         // 3. Izvrši batch INSERT
         if (!empty($insertValues)) {
-            $sql = "INSERT INTO product_price_history (store_hash, product_id, variant_id, price, currency, recorded_at) VALUES " . implode(', ', $insertValues);
+            $columns = $hasProvenance
+                ? 'store_hash, product_id, variant_id, price, currency, recorded_at, parent_promotion_id, parent_promotion_started_at'
+                : 'store_hash, product_id, variant_id, price, currency, recorded_at';
+            $sql = "INSERT INTO product_price_history ($columns) VALUES " . implode(', ', $insertValues);
             $this->db->query($sql, $insertParams);
             return count($insertValues);
         }

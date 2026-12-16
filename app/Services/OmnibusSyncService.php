@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Models\Database;
+use App\Support\StorePriceTarget;
 
 class OmnibusSyncService {
     private $db;
@@ -115,7 +116,7 @@ class OmnibusSyncService {
             array_merge([$this->storeHash], $productIds));
         $versions = array_column($versions, 'version', 'product_id');
         $cachedProducts = $this->db->fetchAll(
-            "SELECT product_id, variant_id, type, price, sale_price, custom_fields, cached_at
+            "SELECT product_id, variant_id, type, price, sale_price, price_inherited, custom_fields, cached_at
              FROM products_cache
              WHERE store_hash = ? AND product_id IN ($placeholders)",
             array_merge([$this->storeHash], $productIds)
@@ -130,6 +131,21 @@ class OmnibusSyncService {
         }
 
         $productsCacheMap = $this->buildParentProductsCacheMap($cachedProducts);
+        if (StorePriceTarget::load($this->db, $this->storeHash) === StorePriceTarget::PARENT) {
+            $parentSales = [];
+            foreach ($cachedProducts as $row) {
+                if ($row['variant_id'] === null) {
+                    $parentSales[(int)$row['product_id']] = $row['sale_price'];
+                }
+            }
+            foreach ($cachedProducts as &$row) {
+                if ($row['variant_id'] !== null && (int)($row['price_inherited'] ?? 0) === 1
+                    && ($row['sale_price'] === null || (float)$row['sale_price'] <= 0)) {
+                    $row['sale_price'] = $parentSales[(int)$row['product_id']] ?? null;
+                }
+            }
+            unset($row);
+        }
         $productsById = [];
         foreach ($cachedProducts as $product) {
             $productsById[(int)$product['product_id']][] = $product;

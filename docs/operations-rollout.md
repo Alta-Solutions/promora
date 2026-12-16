@@ -11,6 +11,14 @@ koja je već bila dodijeljena ostaje poslije isteka promocije.
 
 1. Zaustaviti stari scheduler i worker i sačekati kraj aktivnih procesa. Sačuvati bazu i popis cron zadataka. Na kopiji iste baze provjeriti rokove promocija, aktivna vlasništva i tip vremenske kolone u tabeli webhook događaja. Migracija pretvara DATE u DATETIME. Za već izgubljene sate operator mora provjeriti originalni raspored.
 2. Pokrenuti `php bin/migrate.php --status`, zatim `php bin/migrate.php --up`. Nove instalacije prolaze iste migracije kroz installer. Provjeriti dozvole za ALTER, indekse, generisane kolone i trigere. Ponovljeni `--up` nakon uspjeha treba da prijavi da nema novih migracija.
+
+Za parent nivo promotivne cijene, migracija `202612150002_parent_promotion_pricing`
+dodaje `products_cache.price_inherited`. Nakon migracije osvježiti katalog za
+izabrani store prije promjene postavke. Sačekati završetak promocija, cleanup-a i
+poslova s cijenama te ukloniti postojeće akcijske cijene varijanti. U Settings
+izabrati Parent product. Proizvodi s vlastitom varijantnom osnovnom ili akcijskom
+cijenom biće preskočeni uz dijagnostiku. Ako store koristi Price Lists, kataloški
+parent `sale_price` nije dovoljan za promjenu efektivne cijene.
 3. Ako migracija prijavi višestrukog vlasnika, pregledati grupe iz upita ispod. Uporediti istoriju primjene, cijenu i vrijeme s BigCommerce evidencijom. Sačuvati redove prije ručnog razrješenja i ponoviti migraciju. Druge prodavnice mogu imati iste ID-eve proizvoda.
 4. Pregledati postojeće poslove u statusu `processing` bez tokena. Provjeriti da je stari izvršilac završen i uskladiti već izvršene udaljene promjene prije pojedinačnog vraćanja posla u red. Novi worker automatski preuzima istekle rezervacije koje imaju token.
 
